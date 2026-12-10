@@ -1,0 +1,39 @@
+# WeChatGroupExporter (macOS 原生版)
+
+原生 SwiftUI 开发的 macOS 微信群聊记录导出应用，专为 **macOS Apple Silicon / Intel** 与 **微信 4.2 / 4.x / 3.x** 设计。
+
+## 核心特性
+
+1. **按群精准导出**：
+   - 自动扫描全部群聊（`@chatroom` / `@im.chatroom`），支持按群名、成员、群 ID 搜索，支持勾选单个或多个群聊批量导出。
+   - 支持按日期区间、发送者、关键词预览筛选。
+2. **100% 不加密纯明文输出**：
+   - **JSON (`chat.json`)**：完整元数据（含群成员列表、统计摘要、`encrypted: false`、发送者 `wxid`/备注/昵称/群内昵称、ISO+本地时间、Unix 时间戳、引用/链接/文件结构化字段）。
+   - **Markdown (`chat.md`)**：按日期分组，适合 Obsidian / Notion / 本地知识库。
+   - **离线 HTML (`chat.html`)**：单文件自包含微信气泡排版，内置前端搜索、按发送者/消息类型筛选、深浅色自适应。
+   - **CSV (`chat.csv`)**：UTF-8 BOM 编码，Excel 打开中文无乱码。
+3. **信息完整零错位**：
+   - 原生 Swift + Apple `CommonCrypto` 实现 **SQLCipher 4**（PBKDF2-HMAC-SHA512 256,000 次迭代 + AES-256-CBC + HMAC-SHA512 验真）与 **SQLCipher 3** 解密。
+   - 支持 **`.db-wal` 加密增量帧解密与事务合并**，避免丢失最新群消息。
+   - 支持 **WCDB Zstd 字段压缩 (`WCDB_CT_message_content = 4`)** 解压。
+   - 严格按消息分片（`message_0.db`, `message_1.db`...）独立加载局部 `Name2Id`，结合 `chat_room.ext_buffer` Protobuf 群昵称与 `contact.db` 备注/昵称，杜绝跨分片发送者张冠李戴。
+4. **安全非侵入**：
+   - 全程本地离线运行，只读拷贝解密到独立临时工作区，绝不修改微信原始数据库。
+   - 提密向导采用**私有临时副本 + `CCKeyDerivationPBKDF` / `sqlite3_key` LLDB 捕获**，**绝不修改 `/Applications/WeChat.app`**，**无需关闭 SIP**，同时也支持导入外部 `all_keys.json` 或已解密目录。
+
+## 构建与运行
+
+```bash
+# 运行自动化测试（含真实 SQLCipher 4 + WAL + Zstd + 全格式导出测试）
+swift test
+
+# 直接运行 macOS 原生应用
+swift run WeChatGroupExporter
+
+# 打包为可双击运行的独立 macOS .app 应用（输出至 dist/WeChatGroupExporter.app）
+chmod +x scripts/build_app.sh
+./scripts/build_app.sh
+open dist/WeChatGroupExporter.app
+```
+
+> **隐私与合规提示**：本工具仅用于备份与整理你本人合法拥有的本地微信聊天记录，请勿用于任何侵犯他人隐私或违反相关法律法规的用途。

@@ -1,0 +1,20 @@
+# SwiftPM / Xcode
+.build/
+.swiftpm/
+DerivedData/
+*.xcodeproj/
+xcuserdata/
+Package.resolved
+
+# Build output
+dist/
+
+# macOS
+.DS_Store
+
+# Never commit WeChat keys or decrypted/exported data
+all_keys.json
+*.db
+*.db-wal
+*.db-shm
+exports/
