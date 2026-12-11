@@ -183,6 +183,93 @@ public final class WeChatDatabaseReader: @unchecked Sendable {
         }
     }
 
+    /// Usernames that are WeChat system / service accounts rather than real people.
+    static let nonPersonUsernames: Set<String> = [
+        "filehelper", "weixin", "fmessage", "medianote", "floatbottle", "newsapp", "notifymessage",
+        "brandsessionholder", "brandservicesessionholder", "qqmail", "tmessage", "qmessage", "qqsync",
+        "blogapp", "notification_messages", "opencustomerservicemsg", "exmail_tool", "voipnotifymessage",
+        "userexperience_alarm", "helper_entry", "mphelper", "pc_share", "@placeholder_foldgroup"
+    ]
+
+    /// Whether a username is a one-to-one chat with a real person (not a group, official account or system helper).
+    public static func isPersonUsername(_ username: String) -> Bool {
+        guard !username.isEmpty, !isGroupUsername(username) else { return false }
+        if username.hasPrefix("gh_") || username.hasPrefix("@") { return false }
+        return !nonPersonUsernames.contains(username)
+    }
+
+    /// Lists one-to-one chats with real people (private conversations) that have a message table.
+    /// The result reuses `GroupChat`: `members` holds the other person, and `isPrivateChat` is true.
+    public func loadPrivateChats() throws -> [GroupChat] {
+        var candidates = Set<String>()
+        for username in contactsByWxid.keys where Self.isPersonUsername(username) {
+            candidates.insert(username)
+        }
+
+        var shardTables: [URL: Set<String>] = [:]
+        for shardURL in messageShardURLs {
+            guard let db = try? openReadOnly(shardURL) else { continue }
+            defer { sqlite3_close(db) }
+            let tables = listTables(in: db)
+            shardTables[shardURL] = Set(tables)
+            if storageVersion == .v4, tables.contains("Name2Id") {
+                for name in loadShardName2Id(in: db).values where Self.isPersonUsername(name) {
+                    candidates.insert(name)
+                }
+            }
+        }
+        if let selfWxid { candidates.remove(selfWxid) }
+
+        var chats: [GroupChat] = []
+        for username in candidates {
+            let md5 = Self.md5Hex(username)
+            let candidateTableNames = ["Msg_\(md5)", "Chat_\(md5)", "Msg_\(md5.uppercased())", "Chat_\(md5.uppercased())"]
+            var matchedShards: [String] = []
+            var resolvedTableName = "Msg_\(md5)"
+            var total = 0
+            var minTime: Int64?
+            var maxTime: Int64?
+            var preview = ""
+            for shardURL in messageShardURLs {
+                guard let tables = shardTables[shardURL],
+                      let table = candidateTableNames.first(where: { tables.contains($0) }),
+                      let db = try? openReadOnly(shardURL) else { continue }
+                defer { sqlite3_close(db) }
+                resolvedTableName = table
+                matchedShards.append(shardURL.lastPathComponent)
+                let stats = queryTableStats(in: db, table: table)
+                total += stats.count
+                if let tMin = stats.minTime { minTime = minTime.map { min($0, tMin) } ?? tMin }
+                if let tMax = stats.maxTime, maxTime == nil || tMax >= maxTime! {
+                    maxTime = tMax
+                    preview = stats.lastPreview ?? preview
+                }
+            }
+            guard !matchedShards.isEmpty, total > 0 else { continue }
+            let contact = contactsByWxid[username]
+            let person = GroupMember(
+                wxid: username,
+                remark: contact?.remark ?? "",
+                nickName: contact?.nickName ?? "",
+                alias: contact?.alias ?? ""
+            )
+            chats.append(GroupChat(
+                username: username,
+                name: contact?.nickName ?? "",
+                remark: contact?.remark ?? "",
+                memberCount: 1,
+                members: [person],
+                messageCount: total,
+                firstMessageTime: minTime,
+                lastMessageTime: maxTime,
+                lastMessagePreview: preview,
+                tableName: resolvedTableName,
+                shardFiles: matchedShards
+            ))
+        }
+        return chats.sorted { ($0.lastMessageTime ?? 0) > ($1.lastMessageTime ?? 0) }
+    }
+
     /// Loads ALL messages for a specific group chat across every message shard, sorted chronologically.
     public func loadMessages(
         for group: GroupChat,
@@ -539,6 +626,19 @@ public final class WeChatDatabaseReader: @unchecked Sendable {
             if baseType == 10000 || baseType == 10002 {
                 resolvedWxid = "system"
                 isSelf = false
+            } else if group.isPrivateChat {
+                // One-to-one chat: the sender is either the other person or me.
+                if let mappedWxid, !mappedWxid.isEmpty {
+                    isSelf = mappedWxid != group.username
+                } else {
+                    isSelf = (status == 2 || status == 3)
+                }
+                if isSelf {
+                    if selfWxid == nil, let mappedWxid, !mappedWxid.isEmpty { selfWxid = mappedWxid }
+                    resolvedWxid = selfWxid ?? mappedWxid ?? "self"
+                } else {
+                    resolvedWxid = group.username
+                }
             } else if let prefixWxid, !prefixWxid.isEmpty {
                 resolvedWxid = prefixWxid
                 isSelf = (selfWxid != nil && prefixWxid == selfWxid)
@@ -638,6 +738,8 @@ public final class WeChatDatabaseReader: @unchecked Sendable {
                 wxid = "system"
             } else if isSelf {
                 wxid = selfWxid ?? "self"
+            } else if group.isPrivateChat {
+                wxid = group.username
             } else {
                 wxid = prefixWxid ?? "unknown"
             }

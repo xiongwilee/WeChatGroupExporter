@@ -206,6 +206,11 @@ public struct GroupChat: Identifiable, Hashable, Codable, Sendable {
         self.shardFiles = shardFiles
     }
 
+    /// True for a one-to-one chat with a person (as returned by `loadPrivateChats()`).
+    public var isPrivateChat: Bool {
+        !WeChatDatabaseReader.isGroupUsername(username)
+    }
+
     public var displayName: String {
         let trimmedRemark = remark.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedRemark.isEmpty { return trimmedRemark }

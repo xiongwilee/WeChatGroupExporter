@@ -33,6 +33,12 @@ struct WeChatGroupExporterApp: App {
                 }
                 .keyboardShortcut("e", modifiers: [.command])
                 .disabled(appState.selectedGroupIDs.isEmpty || !appState.hasLoadedData)
+
+                Button("生成年度总结...") {
+                    appState.showAnnualReportSheet = true
+                }
+                .keyboardShortcut("y", modifiers: [.command, .shift])
+                .disabled(!appState.hasLoadedData)
             }
         }
     }

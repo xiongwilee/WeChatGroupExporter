@@ -11,7 +11,9 @@ public enum DemoDatasetBuilder {
         public let keyBundle: WeChatKeyBundle
     }
 
-    public static func createEncryptedDemoDataset(at baseURL: URL) throws -> GeneratedDataset {
+    /// - Parameter includeAnnualSample: also generate a full year (2026) of private and group chats
+    ///   in an extra `message_2.db` shard, for previewing the annual report.
+    public static func createEncryptedDemoDataset(at baseURL: URL, includeAnnualSample: Bool = false) throws -> GeneratedDataset {
         let fm = FileManager.default
         if fm.fileExists(atPath: baseURL.path) {
             try fm.removeItem(at: baseURL)
@@ -45,14 +47,26 @@ public enum DemoDatasetBuilder {
         let plainMsg1 = plainDir.appendingPathComponent("message/message_1.db")
         try buildMessageShard1(at: plainMsg1, group1ID: group1ID, group3ID: group3ID)
 
+        if includeAnnualSample {
+            try DemoAnnualSample.augmentContactDB(at: plainContact)
+            try DemoAnnualSample.augmentSessionDB(at: plainSession)
+            try DemoAnnualSample.buildShard(
+                at: plainDir.appendingPathComponent("message/message_2.db"),
+                groupIDs: (work: group1ID, hiking: group2ID, ai: group3ID)
+            )
+        }
+
         // 5. Encrypt every DB with real SQLCipher 4 (PBKDF2-HMAC-SHA512 256k + AES-256-CBC + HMAC-SHA512)
         let passphrase = "demo-wechat-4.2-passphrase"
-        let filesToEncrypt: [(rel: String, saltByte: UInt8)] = [
+        var filesToEncrypt: [(rel: String, saltByte: UInt8)] = [
             ("contact/contact.db", 0x11),
             ("session/session.db", 0x22),
             ("message/message_0.db", 0x33),
             ("message/message_1.db", 0x44)
         ]
+        if includeAnnualSample {
+            filesToEncrypt.append(("message/message_2.db", 0x55))
+        }
 
         var keyMap: [String: DatabaseKeyEntry] = [:]
         for item in filesToEncrypt {
@@ -93,7 +107,7 @@ public enum DemoDatasetBuilder {
 
     // MARK: - SQLite Construction (with 4096 page size & 80-byte reserve matching SQLCipher 4!)
 
-    private static func createSQLCipherReadyDB(at url: URL) throws -> OpaquePointer {
+    static func createSQLCipherReadyDB(at url: URL) throws -> OpaquePointer {
         var db: OpaquePointer?
         guard sqlite3_open(url.path, &db) == SQLITE_OK, let db else {
             throw WeChatReaderError.sqliteOpenFailed(path: url.lastPathComponent, message: "open failed")
@@ -272,7 +286,7 @@ public enum DemoDatasetBuilder {
 
     // MARK: - Low-Level SQLite Helpers
 
-    private static func createMsgTable(_ db: OpaquePointer, name: String) {
+    static func createMsgTable(_ db: OpaquePointer, name: String) {
         exec(db, """
         CREATE TABLE "\(name)" (
             local_id INTEGER PRIMARY KEY,
@@ -288,11 +302,11 @@ public enum DemoDatasetBuilder {
         """)
     }
 
-    private static func exec(_ db: OpaquePointer, _ sql: String) {
+    static func exec(_ db: OpaquePointer, _ sql: String) {
         sqlite3_exec(db, sql, nil, nil, nil)
     }
 
-    private static func insertRow(_ db: OpaquePointer, sql: String, strings: [String]) {
+    static func insertRow(_ db: OpaquePointer, sql: String, strings: [String]) {
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return }
         defer { sqlite3_finalize(stmt) }
@@ -302,7 +316,7 @@ public enum DemoDatasetBuilder {
         sqlite3_step(stmt)
     }
 
-    private static func insertChatRoom(_ db: OpaquePointer, username: String, owner: String, ext: Data) {
+    static func insertChatRoom(_ db: OpaquePointer, username: String, owner: String, ext: Data) {
         var stmt: OpaquePointer?
         let sql = "INSERT INTO chat_room (username, owner, ext_buffer) VALUES (?, ?, ?)"
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return }
@@ -315,7 +329,7 @@ public enum DemoDatasetBuilder {
         sqlite3_step(stmt)
     }
 
-    private static func insertMsg(
+    static func insertMsg(
         _ db: OpaquePointer,
         table: String,
         localID: Int64,
@@ -344,7 +358,7 @@ public enum DemoDatasetBuilder {
         sqlite3_step(stmt)
     }
 
-    private static func insertMsgBlob(
+    static func insertMsgBlob(
         _ db: OpaquePointer,
         table: String,
         localID: Int64,

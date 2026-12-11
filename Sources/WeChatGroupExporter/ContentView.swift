@@ -20,6 +20,15 @@ struct ContentView: View {
                     Label("数据源 / 解密", systemImage: "key.viewfinder")
                 }
 
+                if state.hasLoadedData {
+                    Button {
+                        state.showAnnualReportSheet = true
+                    } label: {
+                        Label("年度总结", systemImage: "sparkles.rectangle.stack")
+                    }
+                    .help("生成微信年度总结网页")
+                }
+
                 if !state.hasLoadedData {
                     Button {
                         state.loadEncryptedDemoDataset()
@@ -31,6 +40,9 @@ struct ContentView: View {
         }
         .sheet(isPresented: $state.showSetupSheet) {
             SetupWizardView(state: state)
+        }
+        .sheet(isPresented: $state.showAnnualReportSheet) {
+            AnnualReportSheet(state: state)
         }
     }
 

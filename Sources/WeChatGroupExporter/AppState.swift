@@ -56,6 +56,20 @@ final class AppState {
     var decryptLogs: [String] = []
     var lastExportResult: BatchExportResult?
     var generatedCaptureScriptURL: URL?
+
+    // Annual Report
+    var showAnnualReportSheet: Bool = false
+    var annualReportYear: Int = Calendar.current.component(.year, from: Date())
+    var annualIncludePrivateChats: Bool = true
+    var annualIncludeGroups: Bool = true
+    var annualUseOnDeviceAI: Bool = ConversationSummarizerFactory.isOnDeviceModelAvailable
+    var annualTopCount: Int = 6
+    var isGeneratingAnnualReport: Bool = false
+    var annualProgress: Double = 0
+    var annualStatus: String = ""
+    var annualError: String?
+    var lastAnnualReportURL: URL?
+    private var annualReportTask: Task<Void, Never>?
     var defaultOutputKeyURL: URL
 
     init() {
@@ -372,7 +386,7 @@ final class AppState {
         Task {
             do {
                 let (report, workspace) = try await Task.detached(priority: .userInitiated) {
-                    let generated = try DemoDatasetBuilder.createEncryptedDemoDataset(at: demoBase)
+                    let generated = try DemoDatasetBuilder.createEncryptedDemoDataset(at: demoBase, includeAnnualSample: true)
                     let report = try KeyExtractionService.decryptAccountStorage(
                         sourceStorageURL: generated.encryptedStorageURL,
                         keyBundle: generated.keyBundle,
@@ -480,6 +494,77 @@ final class AppState {
                 self.isBusy = false
             }
         }
+    }
+
+    // MARK: - Annual Report
+
+    /// Years that have messages, newest first (falls back to the current year).
+    var availableReportYears: [Int] {
+        let calendar = Calendar.current
+        let current = calendar.component(.year, from: Date())
+        let firsts = groups.compactMap(\.firstMessageTime)
+        guard let earliest = firsts.min() else { return [current] }
+        let firstYear = calendar.component(.year, from: Date(timeIntervalSince1970: TimeInterval(earliest)))
+        return Array((min(firstYear, current)...current).reversed())
+    }
+
+    func generateAnnualReport() {
+        guard let reader, !isGeneratingAnnualReport else { return }
+        guard annualIncludePrivateChats || annualIncludeGroups else {
+            annualError = "请至少选择私聊或群聊中的一项"
+            return
+        }
+        annualError = nil
+        lastAnnualReportURL = nil
+        isGeneratingAnnualReport = true
+        annualProgress = 0.01
+        annualStatus = "准备生成 \(annualReportYear) 年度总结…"
+
+        let options = AnnualReportOptions(
+            year: annualReportYear,
+            includePrivateChats: annualIncludePrivateChats,
+            includeGroups: annualIncludeGroups,
+            topContactCount: annualTopCount,
+            topGroupCount: annualTopCount,
+            useOnDeviceAI: annualUseOnDeviceAI
+        )
+        let summarizer = annualUseOnDeviceAI ? ConversationSummarizerFactory.makeOnDeviceIfAvailable() : nil
+        let outputDir = outputDirectory.appendingPathComponent("年度总结_\(annualReportYear)", isDirectory: true)
+        let currentReader = reader
+
+        annualReportTask = Task {
+            do {
+                let output = try await Task.detached(priority: .userInitiated) {
+                    let report = try await AnnualReportBuilder.build(
+                        reader: currentReader,
+                        options: options,
+                        summarizer: summarizer
+                    ) { pct, msg in
+                        Task { @MainActor in
+                            self.annualProgress = pct
+                            self.annualStatus = msg
+                        }
+                    }
+                    return try AnnualReportHTMLRenderer.write(report, to: outputDir)
+                }.value
+                self.lastAnnualReportURL = output.htmlURL
+                self.annualProgress = 1
+                self.annualStatus = "年度总结已生成"
+                self.isGeneratingAnnualReport = false
+                NSWorkspace.shared.open(output.htmlURL)
+            } catch is CancellationError {
+                self.annualStatus = "已取消"
+                self.isGeneratingAnnualReport = false
+            } catch {
+                self.annualError = "生成失败：\(error.localizedDescription)"
+                self.annualStatus = ""
+                self.isGeneratingAnnualReport = false
+            }
+        }
+    }
+
+    func cancelAnnualReport() {
+        annualReportTask?.cancel()
     }
 
     func chooseOutputDirectory() {
