@@ -1,5 +1,7 @@
 #!/bin/zsh
 set -euo pipefail
+# Let cleanup globs such as GroupTrace-*.dmg expand to nothing when no old artifacts exist.
+setopt NULL_GLOB
 
 PROJECT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 SWIFT_TARGET="WeChatGroupExporter"
