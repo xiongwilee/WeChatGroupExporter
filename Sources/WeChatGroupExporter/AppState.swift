@@ -22,6 +22,7 @@ final class AppState {
 
     // Loaded Data
     private var reader: WeChatDatabaseReader?
+    var currentReader: WeChatDatabaseReader? { reader }
     var groups: [GroupChat] = []
     var selectedGroupIDs: Set<String> = []
     /// Per-group checked message IDs (`group.username -> Set<ChatMessage.id>`).
@@ -71,6 +72,13 @@ final class AppState {
     var lastAnnualReportURL: URL?
     private var annualReportTask: Task<Void, Never>?
     var defaultOutputKeyURL: URL
+
+    // Email digest
+    var showDigestSheet: Bool = false
+    let digest = DigestViewModel()
+    /// What was loaded last, so the background job can reopen the same data.
+    var lastLoadedSource: DigestSource?
+    var lastLoadedKeyBundle: WeChatKeyBundle?
 
     init() {
         self.environment = KeyExtractionService.inspectLocalEnvironment()
@@ -348,6 +356,8 @@ final class AppState {
                     url: report.workspaceURL,
                     label: "\(sourceLabel)（已解密 \(report.decryptedCount) 库）"
                 )
+                self.lastLoadedSource = DigestSource(kind: .account, path: sourceStorageURL.path, label: sourceLabel)
+                self.lastLoadedKeyBundle = bundle
                 self.showSetupSheet = false
             } catch {
                 self.errorMessage = error.localizedDescription
@@ -364,6 +374,8 @@ final class AppState {
         Task {
             do {
                 try await openDecryptedWorkspace(url: url, label: label ?? "已解密目录：\(url.lastPathComponent)")
+                self.lastLoadedSource = DigestSource(kind: .decryptedDirectory, path: url.path, label: "已解密目录：\(url.lastPathComponent)")
+                self.lastLoadedKeyBundle = nil
                 self.showSetupSheet = false
             } catch {
                 self.errorMessage = error.localizedDescription
@@ -400,6 +412,8 @@ final class AppState {
                     url: workspace,
                     label: "内置演示数据（实时 SQLCipher 4 + Zstd 解密）"
                 )
+                self.lastLoadedSource = DigestSource(kind: .demo, label: "内置演示数据")
+                self.lastLoadedKeyBundle = nil
                 self.showSetupSheet = false
             } catch {
                 self.errorMessage = "演示数据加载失败：\(error.localizedDescription)"

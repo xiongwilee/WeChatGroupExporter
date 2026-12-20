@@ -1,7 +1,27 @@
 import AppKit
 import SwiftUI
+import WeChatExporterCore
 
+/// Started by the LaunchAgent with `--run-digest`, the app runs due email rules headless and exits;
+/// otherwise it opens the normal window.
 @main
+enum AppEntry {
+    static func main() {
+        if CommandLine.arguments.contains(DigestLaunchAgent.argument) {
+            let store = DigestStore()
+            do {
+                let outcomes = try DigestRunner(store: store).run()
+                if outcomes.isEmpty { print("没有到点的规则") }
+            } catch {
+                store.appendLog("后台运行失败：\(error.localizedDescription)")
+                print(error.localizedDescription)
+            }
+            exit(0)
+        }
+        WeChatGroupExporterApp.main()
+    }
+}
+
 struct WeChatGroupExporterApp: App {
     @State private var appState = AppState()
 
@@ -39,6 +59,11 @@ struct WeChatGroupExporterApp: App {
                 }
                 .keyboardShortcut("y", modifiers: [.command, .shift])
                 .disabled(!appState.hasLoadedData)
+
+                Button("邮件提醒...") {
+                    appState.showDigestSheet = true
+                }
+                .keyboardShortcut("m", modifiers: [.command, .shift])
             }
         }
     }

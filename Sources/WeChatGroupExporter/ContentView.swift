@@ -29,6 +29,13 @@ struct ContentView: View {
                     .help("生成微信年度总结网页")
                 }
 
+                Button {
+                    state.showDigestSheet = true
+                } label: {
+                    Label("邮件提醒", systemImage: "envelope.badge")
+                }
+                .help("按规则定时检索聊天，有匹配就发邮件")
+
                 if !state.hasLoadedData {
                     Button {
                         state.loadEncryptedDemoDataset()
@@ -43,6 +50,9 @@ struct ContentView: View {
         }
         .sheet(isPresented: $state.showAnnualReportSheet) {
             AnnualReportSheet(state: state)
+        }
+        .sheet(isPresented: $state.showDigestSheet) {
+            DigestSheet(state: state, model: state.digest)
         }
     }
 
