@@ -4,7 +4,7 @@
 用法：
     RECEIVE_KEY=<接收消息服务的密钥> ANSWER_KEY=<提供回答服务的密钥> python3 scripts/demo_receiver.py
 
-在 App 的「设置 → 外部服务」里添加：
+在 App 的「设置 → 连接 → 自己的服务」里添加：
     接收消息  http://127.0.0.1:8787/events
     提供回答  http://127.0.0.1:8787/ask
 """

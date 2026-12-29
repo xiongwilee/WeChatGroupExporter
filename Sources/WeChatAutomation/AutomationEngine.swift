@@ -40,6 +40,8 @@ public struct AutomationEnvironment: Sendable {
     public var signingKey: @Sendable (UUID) -> String?
     public var services: ServiceClient
     public var replies: any ReplySending
+    public var appLinks = AppLinkClient()
+    public var appSecret: @Sendable (AppConnection) -> AppLinkSecret? = { AutomationKeychain.appSecret(for: $0.linkID) }
     /// How long to look for a sent reply in the message database.
     public var confirmAttempts = 20
     public var confirmInterval: TimeInterval = 1
@@ -94,6 +96,7 @@ public actor AutomationEngine {
     private var inFlight: [String: Task<Void, Never>] = [:]
     private var replyTask: Task<Void, Never>?
     private var lastReplyAt: [String: Date] = [:]
+    private var lastAppSync = Date.distantPast
     private var lastPurge = Date.distantPast
     private var purgedForDays = 0
     private var ticking = false
@@ -122,10 +125,14 @@ public actor AutomationEngine {
                 lastPurge = now
                 purgedForDays = config.keepsRecordsForDays
             }
-            if config.paused { return report(.paused) }
+            if config.paused {
+                syncApps(config: config, now: now)
+                return report(.paused)
+            }
             let rules = config.runnableRules
             guard !rules.isEmpty else {
                 closeSession()
+                syncApps(config: config, now: now)
                 return report(.idle)
             }
             let due = try rules.flatMap { rule in
@@ -141,6 +148,7 @@ public actor AutomationEngine {
                 for (rule, action) in due { await runScheduled(rule: rule, action: action, config: config, now: now) }
             }
             dispatch(config: config, now: now)
+            syncApps(config: config, now: now)
             report(.watching, checked: now)
         } catch {
             report(.problem(error.localizedDescription))
@@ -292,6 +300,8 @@ public actor AutomationEngine {
                     if matched, action.schedule == nil { planned.append((rule, action, .pending, nil)) }
                 case .service:
                     if matched, !message.sender.isSelf, action.sendsEverything || MessageMatcher.isText(message) { planned.append((rule, action, .pending, nil)) }
+                case .app:
+                    if matched, config.use(of: action)?.kinds.contains(MessageMatcher.kind(of: message)) ?? false { planned.append((rule, action, .pending, nil)) }
                 case .ask:
                     guard !message.sender.isSelf, message.messageType == 1 else { continue }
                     if matched {
@@ -326,6 +336,10 @@ public actor AutomationEngine {
         switch action.kind {
         case .email:
             return (action.recipients.joined(separator: "、"), hash(action.recipients.sorted().joined(separator: ",")))
+        case .app:
+            // Another child is another recipient; the same child after connecting again, or another nickname, is not.
+            let picked = (config.use(of: action)?.options ?? []).filter(\.isChoice).map { "\($0.id)=\(action.options?[$0.id] ?? "")" }
+            return (config.appTarget(action), hash(([action.appID ?? "", action.useID ?? ""] + picked.sorted()).joined(separator: "|")))
         case .service, .ask:
             let service = config.service(action.serviceID)
             return (service?.name ?? "", hash("\(service?.id.uuidString ?? "")|\(service?.url ?? "")"))
@@ -412,11 +426,13 @@ public actor AutomationEngine {
         let pending = ((try? db.deliveries(states: [.pending], limit: 500)) ?? []).reversed()
             // Dates lose a fraction of a microsecond in the database.
             .filter { $0.nextAt.timeIntervalSince(now) < 0.01 && inFlight[$0.id] == nil }
-        var mails: [UUID: [Delivery]] = [:]
+        var mails: [UUID: [Delivery]] = [:], toApps: [UUID: [Delivery]] = [:]
         for delivery in pending {
             guard let (rule, action) = current(delivery, config: config) else { continue }
             if delivery.kind == .email {
                 mails[action.id, default: []].append(delivery)
+            } else if delivery.kind == .app {
+                toApps[action.id, default: []].append(delivery)
             } else {
                 start(delivery.id) { await self.callService(delivery, rule: rule, action: action, config: config) }
             }
@@ -425,6 +441,12 @@ public actor AutomationEngine {
         for group in mails.values {
             guard let first = group.first, let (rule, action) = current(first, config: config) else { continue }
             start(first.id) { await self.sendMail(group, rule: rule, action: action, config: config) }
+        }
+        for group in toApps.values {
+            for chunk in stride(from: 0, to: group.count, by: AppLinkClient.batch).map({ Array(group[$0..<min($0 + AppLinkClient.batch, group.count)]) }) {
+                guard let (_, action) = current(chunk[0], config: config) else { continue }
+                start(chunk[0].id) { await self.sendToApp(chunk, action: action, config: config) }
+            }
         }
         startReplies()
     }
@@ -487,6 +509,75 @@ public actor AutomationEngine {
             _ = try? db.move(delivery.id, from: [.running], to: .pending, note: "\(reason)，将自动重试", nextAt: Date().addingTimeInterval(delay))
         } else {
             _ = try? db.move(delivery.id, from: [.running], to: .failed, note: "\(reason)，已重试 \(Self.retryDelays.count) 次")
+        }
+    }
+
+    // MARK: Apps on the phone
+
+    private func sendToApp(_ group: [Delivery], action: RuleAction, config: AutomationConfig) async {
+        guard let connection = config.connection(action.appID) else { return }
+        var items: [(id: String, plain: Data)] = [], claimed: [Delivery] = []
+        for d in group {
+            guard let eventID = d.eventID, let event = try? db.event(eventID), event.text != nil, let plain = try? AppLinkClient.item(event: event, action: action),
+                  (try? db.move(d.id, from: [.pending], to: .running, attempts: d.attempts + 1)) == true else { continue }
+            var sent = "\(event.chatName) · \(event.senderName) · \(MailComposer.stamp(event.occurredAt))\n\(String((event.body ?? event.text ?? "").prefix(AppLinkClient.maxText)))"
+            if let quote = event.quote, !quote.isEmpty { sent += "\n引用：\(quote)" }
+            try? db.recordContent(sent, id: d.id, for: [d.id], now: Date())
+            items.append((d.id, plain))
+            claimed.append(d)
+        }
+        guard !items.isEmpty else { return }
+        do {
+            guard let secret = env.appSecret(connection) else { throw AppLinkError.gone }
+            try await env.appLinks.post(items, connection, secret)
+            for d in claimed { _ = try? db.move(d.id, from: [.running], to: .succeeded) }
+        } catch AppLinkError.gone {
+            try? db.setAppStatus(link: connection.linkID, profile: nil, gone: true)
+            for d in claimed { _ = try? db.move(d.id, from: [.running], to: .failed, note: "手机已断开连接，请重新连接后重试") }
+        } catch {
+            // The mailbox or the network is down: worth waiting for, until the message is a day old.
+            for d in claimed {
+                let delay = Self.retryDelays.indices.contains(d.attempts) ? Self.retryDelays[d.attempts] : 900
+                _ = try? db.move(d.id, from: [.running], to: .pending, note: "\(error.localizedDescription)，将自动重试", nextAt: Date().addingTimeInterval(delay))
+            }
+        }
+    }
+
+    /// Picks up what the phone made of the messages, and what it offers now.
+    private func syncApps(config: AutomationConfig, now: Date) {
+        let connected = config.connections.filter { !$0.gone }
+        guard !connected.isEmpty, inFlight["app-sync"] == nil else { return }
+        let waiting = (try? db.waitsForApp()) ?? false
+        guard now.timeIntervalSince(lastAppSync) >= (waiting ? 60 : 600) else { return }
+        lastAppSync = now
+        start("app-sync") { for c in connected { await self.sync(c) } }
+    }
+
+    /// Also when the person is looking at the settings and does not want to wait.
+    public func syncAppsNow() async {
+        guard let config = try? store.loadConfig() else { return }
+        for c in config.connections where !c.gone { await sync(c) }
+        onChange?(status)
+    }
+
+    private func sync(_ c: AppConnection) async {
+        guard let secret = env.appSecret(c) else { return }
+        do {
+            if let profile = try await env.appLinks.profile(c, secret) { try db.setAppStatus(link: c.linkID, profile: profile, gone: false) }
+            for _ in 0..<20 {
+                let receipts = try await env.appLinks.receipts(c, secret)
+                guard !receipts.isEmpty else { return }
+                for r in receipts {
+                    let text = String(r.text.prefix(200))
+                    // A crash between posting and noting it down leaves the delivery behind its receipt.
+                    try db.move(r.id, from: [.succeeded, .pending, .running], to: r.result == "failed" ? .failed : .succeeded, note: r.result == "failed" ? text : nil, reply: r.result == "failed" ? nil : text)
+                }
+                try await env.appLinks.acknowledge(receipts.map(\.id), c, secret)
+            }
+        } catch AppLinkError.gone {
+            try? db.setAppStatus(link: c.linkID, profile: nil, gone: true)
+        } catch {
+            // Next time.
         }
     }
 

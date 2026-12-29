@@ -27,7 +27,9 @@ struct RuleEditor: View {
     private var hasDraft: Bool { automation.config.hasDraft(saved.id) }
     private var canSave: Bool { automation.config.canSave(saved.id) }
     private var canEnable: Bool { automation.config.canEnable(saved.id) }
-    private var sendsOut: Bool { rule.actions.contains { $0.kind != .email } }
+    /// To a program of someone's own: groups only, and everyone in them should know.
+    private var sendsOut: Bool { rule.actions.contains { $0.kind.isService } }
+    private var sendsToPhone: Bool { rule.actions.contains { $0.kind == .app } }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -42,6 +44,8 @@ struct RuleEditor: View {
                     trySection
                 }
                 .formStyle(.grouped)
+                Divider()
+                editBar
             case .history:
                 RuleHistory(automation: automation, ruleID: saved.id)
             }
@@ -51,7 +55,7 @@ struct RuleEditor: View {
             Button(step == .save ? "保存" : hasDraft ? "保存并启用" : "启用") { step == .save ? automation.save(saved.id) : automation.enable(saved.id) }
             Button("取消", role: .cancel) {}
         } message: { _ in
-            Text(sendsOut ? "\(rule.scopeSummary)里\(rule.conditionSummary)，会发给「\(serviceNames)」。请确认群成员知道并同意。" : "会先保存刚才的修改，再按新的设置开始运行。")
+            Text(sendsToPhone && !sendsOut ? "\(rule.scopeSummary)里\(rule.conditionSummary)，会加密发给「\(appNames)」，由手机上的 AI 整理。" : sendsOut ? "\(rule.scopeSummary)里\(rule.conditionSummary)，会发给「\([serviceNames, appNames].filter { !$0.isEmpty }.joined(separator: "、"))」。请确认群成员知道并同意。" : "会先保存刚才的修改，再按新的设置开始运行。")
         }
         .confirmationDialog("删除「\(rule.name)」？", isPresented: $confirmDelete) {
             Button("删除", role: .destructive) { automation.deleteRule(rule.id) }
@@ -67,67 +71,68 @@ struct RuleEditor: View {
         confirming == .save ? "保存「\(rule.name)」的修改？" : hasDraft ? "保存修改并启用「\(rule.name)」？" : "启用「\(rule.name)」？"
     }
 
+    private var appNames: String { rule.actions.filter { $0.kind == .app }.map(automation.config.appTarget).joined(separator: "、") }
+
     private var serviceNames: String {
-        rule.actions.filter { $0.kind != .email }.compactMap { automation.config.service($0.serviceID)?.name }.joined(separator: "、")
+        rule.actions.filter(\.kind.isService).compactMap { automation.config.service($0.serviceID)?.name }.joined(separator: "、")
     }
 
+    /// Always the same three things in the same places. Everything about unsaved changes is in `editBar`.
     private var header: some View {
-        VStack(spacing: 10) {
-            HStack(spacing: 10) {
-                VStack(alignment: .leading, spacing: 3) {
-                    TextField("规则名称", text: $rule.name).textFieldStyle(.plain).font(.title3.bold())
-                    Text(statusLine.text).font(.caption).foregroundStyle(statusLine.color).lineLimit(2).help(statusLine.text)
-                }
-                Spacer()
-                Button(role: .destructive) { confirmDelete = true } label: { Image(systemName: "trash") }
-                    .buttonStyle(.borderless).help("删除规则").accessibilityLabel("删除规则")
-                if hasDraft {
-                    Button("放弃修改") { automation.config.discardDraft(saved.id) }.help("回到上次保存的设置")
-                    saveButton
-                }
-                Toggle("启用", isOn: running).toggleStyle(.switch).tint(.green).disabled(!saved.enabled && !canEnable)
-                    .help(saved.enabled ? "关掉后不再处理新消息，设置会保留" : canEnable ? "开始处理新消息" : "设置完整后才能启用")
-            }
+        HStack(spacing: 16) {
+            TextField("规则名称", text: $rule.name).textFieldStyle(.plain).font(.title3.bold()).frame(minWidth: 100)
             Picker("", selection: $page) { ForEach(Page.allCases, id: \.self) { Text($0.rawValue).tag($0) } }
-                .pickerStyle(.segmented).labelsHidden().frame(maxWidth: 260)
+                .pickerStyle(.segmented).labelsHidden().fixedSize()
+            HStack(spacing: 10) {
+                Toggle("启用", isOn: running).toggleStyle(.switch).tint(.green).disabled(!saved.enabled && !canEnable)
+                    .help(saved.enabled ? "关掉后不再处理新消息，设置会保留" : canEnable ? "开始处理新消息" : "还差：\(problems.joined(separator: "、"))")
+                Menu {
+                    Button("删除规则...", role: .destructive) { confirmDelete = true }
+                } label: { Image(systemName: "ellipsis") }
+                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().accessibilityLabel("更多")
+            }
         }
-        .padding(.horizontal, 16).padding(.vertical, 12)
+        .padding(.horizontal, 16).frame(height: 52)
     }
 
-    /// Only there while something is unsaved. Has no effect on whether the rule runs.
-    @ViewBuilder
-    private var saveButton: some View {
-        let button = Button("保存") {
-            if saved.enabled && changesWhatIsSent { confirming = .save } else { automation.save(saved.id) }
+    /// Keeps its place and its buttons whether or not there is something to save, so nothing moves while editing.
+    private var editBar: some View {
+        HStack(spacing: 10) {
+            Text(editNote.text).font(.callout).foregroundStyle(editNote.color).lineLimit(1).truncationMode(.tail).help(editNote.text)
+            Spacer(minLength: 12)
+            Button("放弃修改") { automation.config.discardDraft(saved.id) }.disabled(!hasDraft).help("回到上次保存的设置")
+            Button("保存") {
+                if saved.enabled && changesWhatIsSent { confirming = .save } else { automation.save(saved.id) }
+            }
+            .buttonStyle(.borderedProminent).tint(.green).disabled(!canSave)
+            .keyboardShortcut("s", modifiers: .command)
         }
-        .keyboardShortcut("s", modifiers: .command)
-        .disabled(!canSave)
-        if canSave { button.buttonStyle(.borderedProminent).tint(.green) } else { button }
+        .padding(.horizontal, 16).frame(height: 48)
+    }
+
+    /// One thing at a time: what is missing matters more than that something is unsaved.
+    private var editNote: (text: String, color: Color) {
+        if !problems.isEmpty { return ("还差：\(problems.joined(separator: "、"))", .orange) }
+        if hasDraft { return (saved.enabled ? "有修改，保存后生效" : "有修改未保存", .secondary) }
+        return ("", .secondary)
     }
 
     private var running: Binding<Bool> {
         Binding(get: { saved.enabled }, set: { on in
-            if !on { automation.config.stop(saved.id) } else if sendsOut || hasDraft { confirming = .enable } else { automation.enable(saved.id) }
+            if !on { automation.config.stop(saved.id) } else if sendsOut || sendsToPhone || hasDraft { confirming = .enable } else { automation.enable(saved.id) }
         })
     }
 
     /// Sending messages to a service needs a clear yes whenever that changes, not for a new name.
     private var changesWhatIsSent: Bool {
-        sendsOut && (rule.scope != saved.scope || rule.actions != saved.actions || rule.conditionSummary != saved.conditionSummary)
-    }
-
-    private var statusLine: (text: String, color: Color) {
-        let missing = problems.isEmpty ? "" : "还差：\(problems.joined(separator: "、"))"
-        if hasDraft { return ((saved.enabled ? "有修改未保存，目前仍按原来的设置运行。" : "有修改未保存。") + missing, .orange) }
-        if !missing.isEmpty { return (missing, .orange) }
-        return saved.enabled ? ("正在运行", .green) : ("没有启用", .secondary)
+        (sendsOut || sendsToPhone) && (rule.scope != saved.scope || rule.actions != saved.actions || rule.conditionSummary != saved.conditionSummary)
     }
 
     // MARK: Which chats
 
     private var chatsSection: some View {
         Section("在哪些聊天") {
-            if !sendsOut || rule.scope.mode == .all {
+            if !(sendsOut || sendsToPhone) || rule.scope.mode == .all {
                 Picker("范围", selection: $rule.scope.mode) {
                     Text("指定聊天").tag(ChatScope.Mode.selected)
                     Text("所有聊天").tag(ChatScope.Mode.all)
@@ -164,7 +169,9 @@ struct RuleEditor: View {
         } header: {
             Text("收到什么消息")
         } footer: {
-            if rule.actions.contains(where: { $0.kind == .service }) && rule.keywords.isEmpty && rule.senders.isEmpty && !rule.onlyMentionsMe {
+            if sendsToPhone && !sendsOut && rule.senders.isEmpty {
+                Text("在「发送人」里填老师的称呼，就只处理老师说的话。").foregroundStyle(.secondary).multilineTextAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading)
+            } else if rule.actions.contains(where: { $0.kind == .service }) && rule.keywords.isEmpty && rule.senders.isEmpty && !rule.onlyMentionsMe {
                 Text("没有设置条件，这些群里别人发的全部\(rule.actions.contains { $0.sendsEverything } ? "" : "文字")消息都会发给服务。").foregroundStyle(.orange).multilineTextAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading)
             }
         }
@@ -177,15 +184,16 @@ struct RuleEditor: View {
             ForEach($rule.actions) { $action in
                 VStack(alignment: .leading, spacing: 10) {
                     HStack {
-                        Label(title(action.kind), systemImage: icon(action.kind)).fontWeight(.medium)
+                        Label(title(action), systemImage: icon(action)).fontWeight(.medium)
                         Spacer()
                         Button { rule.actions.removeAll { $0.id == action.id } } label: { Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary) }
-                            .buttonStyle(.plain).accessibilityLabel("移除动作：\(title(action.kind))")
+                            .buttonStyle(.plain).accessibilityLabel("移除动作：\(title(action))")
                     }
                     switch action.kind {
                     case .email: emailFields($action)
                     case .service: serviceFields($action)
                     case .ask: askFields($action)
+                    case .app: AppUseFields(automation: automation, action: $action)
                     }
                 }
                 .padding(.vertical, 4)
@@ -194,6 +202,17 @@ struct RuleEditor: View {
                 Button("发邮件") {
                     rule.actions.append(RuleAction(kind: .email, recipients: SMTPClient.isValidAddress(automation.config.smtp.username) ? [automation.config.smtp.username] : []))
                 }
+                ForEach(ConnectableApp.all) { app in
+                    Section(app.name) {
+                        ForEach(automation.config.connection(app.id)?.profile.uses ?? app.expected) { use in
+                            Button(use.title) {
+                                rule.scope.mode = .selected
+                                rule.actions.append(automation.config.withDefaults(.app(app, use: use.id)))
+                            }
+                        }
+                    }
+                }
+                Divider()
                 Button("发给服务") { addServiceAction(.service, .receive) }
                 Button("回答提问") {
                     rule.onlyMentionsMe = true
@@ -211,19 +230,21 @@ struct RuleEditor: View {
         rule.actions.append(RuleAction(kind: kind, serviceID: automation.config.services.first { $0.purpose == purpose }?.id))
     }
 
-    private func title(_ kind: RuleAction.Kind) -> String {
-        switch kind {
+    private func title(_ action: RuleAction) -> String {
+        switch action.kind {
         case .email: "发邮件"
         case .service: "发给服务"
         case .ask: "回答提问"
+        case .app: "\(automation.config.appName(action)) · \(automation.config.use(of: action)?.title ?? "未知用途")"
         }
     }
 
-    private func icon(_ kind: RuleAction.Kind) -> String {
-        switch kind {
+    private func icon(_ action: RuleAction) -> String {
+        switch action.kind {
         case .email: "envelope"
         case .service: "paperplane"
         case .ask: "text.bubble"
+        case .app: ConnectableApp.all.first { $0.id == action.appID }?.icon ?? "iphone"
         }
     }
 

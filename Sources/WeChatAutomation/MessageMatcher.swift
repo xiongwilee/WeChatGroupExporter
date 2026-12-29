@@ -206,8 +206,8 @@ public enum MailComposer {
             text += "\n……还有 \(total - shown) 条未列出。\n"
             html += "<p style=\"color:#888;font-size:13px\">还有 \(total - shown) 条未列出。</p>"
         }
-        text += "\n—— 由「微信聊天导出助手」在你的 Mac 上生成并发送。"
-        html += "<p style=\"color:#aaa;font-size:12px;margin-top:20px\">由「微信聊天导出助手」在你的 Mac 上生成并发送。</p></div></div>"
+        text += "\n—— 由「微信聊天助手」在你的 Mac 上生成并发送。"
+        html += "<p style=\"color:#aaa;font-size:12px;margin-top:20px\">由「微信聊天助手」在你的 Mac 上生成并发送。</p></div></div>"
 
         return MailMessage(fromName: settings.fromName, fromAddress: settings.username, to: action.recipients, subject: subject, text: text, html: html)
     }

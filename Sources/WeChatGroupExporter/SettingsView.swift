@@ -16,7 +16,7 @@ struct SettingsView: View {
         TabView(selection: $automation.settingsTab) {
             sourceTab.tabItem { Label("微信数据", systemImage: "externaldrive") }.tag(SettingsTab.source)
             MailSettings(automation: automation).tabItem { Label("发件邮箱", systemImage: "envelope") }.tag(SettingsTab.mail)
-            ServiceSettings(automation: automation).tabItem { Label("外部服务", systemImage: "paperplane") }.tag(SettingsTab.services)
+            ServiceSettings(automation: automation).tabItem { Label("连接", systemImage: "link") }.tag(SettingsTab.services)
             backgroundTab.tabItem { Label("后台与隐私", systemImage: "lock.shield") }.tag(SettingsTab.background)
             updatesTab.tabItem { Label("更新", systemImage: "arrow.down.circle") }.tag(SettingsTab.updates)
         }
@@ -193,9 +193,31 @@ private struct ServiceSettings: View {
     @State private var purpose = ExternalService.Purpose.receive
     @State private var addError: String?
     @State private var deleting: ExternalService?
+    @State private var connecting: ConnectableApp?
+    @State private var disconnecting: AppConnection?
 
     var body: some View {
         Form {
+            Section {
+                ForEach(ConnectableApp.all) { app in
+                    let connection = automation.config.connection(app.id)
+                    HStack {
+                        Image(systemName: app.icon).foregroundStyle(.green).frame(width: 24)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(app.name).fontWeight(.medium)
+                            Text(status(app, connection)).font(.caption).foregroundStyle(connection?.gone ?? false ? .orange : .secondary).lineLimit(1)
+                        }
+                        Spacer()
+                        if let connection { Button(connection.gone ? "移除..." : "断开...") { disconnecting = connection } }
+                        if connection == nil || connection!.gone { Button(connection == nil ? "连接..." : "重新连接...") { connecting = app } }
+                    }
+                    .controlSize(.small)
+                }
+            } header: {
+                Text("手机上的应用")
+            } footer: {
+                Text("消息端到端加密，中转时没有人能看到。").foregroundStyle(.secondary).multilineTextAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading)
+            }
             Section {
                 if automation.config.services.isEmpty { Text("还没有服务").foregroundStyle(.secondary) }
                 ForEach(automation.config.services) { service in
@@ -216,6 +238,8 @@ private struct ServiceSettings: View {
                     }
                     .controlSize(.small)
                 }
+            } header: {
+                Text("自己的服务")
             }
             Section {
                 TextField("名称", text: $name, prompt: Text("例如：房源服务"))
@@ -237,10 +261,21 @@ private struct ServiceSettings: View {
         }
         .formStyle(.grouped)
         .onChange(of: name + url) { addError = nil }
+        .onAppear { automation.syncApps() }
+        .sheet(item: $connecting) { AppConnectSheet(automation: automation, app: $0) }
+        .confirmationDialog("断开「\(disconnecting?.profile.name ?? "")」？", isPresented: Binding(get: { disconnecting != nil }, set: { if !$0 { disconnecting = nil } }), presenting: disconnecting) { c in
+            Button("断开", role: .destructive) { automation.disconnect(c) }
+            Button("取消", role: .cancel) {}
+        } message: { _ in Text("用到它的规则会停下来，手机还没收取的消息会删除。手机上已经记下的内容不受影响。") }
         .confirmationDialog("删除「\(deleting?.name ?? "")」？", isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }), presenting: deleting) { service in
             Button("删除", role: .destructive) { automation.deleteService(service.id) }
             Button("取消", role: .cancel) {}
         } message: { _ in Text("用到它的规则会停下来，签名密钥也会一并删除。") }
+    }
+
+    private func status(_ app: ConnectableApp, _ c: AppConnection?) -> String {
+        guard let c else { return "可以用来：\(app.expected.map(\.title).joined(separator: "、"))" }
+        return c.gone ? "手机已断开连接" : "已连接 \(c.profile.device) · \(c.profile.uses.map(\.title).joined(separator: "、"))"
     }
 
     private func add() {

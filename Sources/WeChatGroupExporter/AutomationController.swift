@@ -15,6 +15,7 @@ final class AutomationController {
     enum Template: String, CaseIterable, Identifiable {
         case keyword = "关键词提醒我"
         case digest = "每天汇总发给我"
+        case growth = "记录宝宝成长"
         case service = "转发给我的服务"
         case answer = "群里 @ 我时回答"
 
@@ -23,6 +24,7 @@ final class AutomationController {
             switch self {
             case .keyword: "bell"
             case .digest: "envelope"
+            case .growth: ConnectableApp.growth.icon
             case .service: "paperplane"
             case .answer: "at"
             }
@@ -31,6 +33,7 @@ final class AutomationController {
             switch self {
             case .keyword: "出现某些词时马上发邮件"
             case .digest: "每天固定时间，把匹配的消息整理成一封邮件"
+            case .growth: "把老师在群里的反馈记进手机上的「北北熊成长」"
             case .service: "把匹配的消息发给你自己的程序"
             case .answer: "向你的服务要答案，确认后回到原群"
             }
@@ -121,6 +124,11 @@ final class AutomationController {
             var runs: [UUID: ActionRun] = [:]
             for action in config.rules.flatMap(\.actions) where action.schedule != nil { runs[action.id] = try database.lastRun(actionID: action.id) }
             if runs != self.runs { self.runs = runs }
+            for c in config.connections {
+                guard let status = try database.appStatus(link: c.linkID), let i = config.connections.firstIndex(where: { $0.linkID == c.linkID }) else { continue }
+                if let profile = status.profile, profile != c.profile { config.connections[i].profile = profile }
+                if status.gone != c.gone { config.connections[i].gone = status.gone }
+            }
         } catch { message = (error.localizedDescription, true) }
     }
 
@@ -143,7 +151,7 @@ final class AutomationController {
         do {
             try store.saveConfig(config)
             // Typing in a draft changes nothing for the engine.
-            if config.rules != old.rules || config.paused != old.paused || config.source != old.source || config.services != old.services || config.keepsRecordsForDays != old.keepsRecordsForDays { poked = true }
+            if config.rules != old.rules || config.paused != old.paused || config.source != old.source || config.services != old.services || config.connections != old.connections || config.keepsRecordsForDays != old.keepsRecordsForDays { poked = true }
         } catch { message = ("保存设置失败：\(error.localizedDescription)", true) }
     }
 
@@ -169,6 +177,7 @@ final class AutomationController {
         switch template {
         case .keyword: rule.actions = [RuleAction(kind: .email, recipients: me)]
         case .digest: rule.actions = [RuleAction(kind: .email, recipients: me, schedule: DigestSchedule())]
+        case .growth: rule.actions = [config.withDefaults(.app(.growth, use: "growth_record"))]
         case .service: rule.actions = [RuleAction(kind: .service, serviceID: config.services.first { $0.purpose == .receive }?.id)]
         case .answer:
             rule.onlyMentionsMe = true
@@ -195,6 +204,33 @@ final class AutomationController {
     func deleteService(_ id: UUID) {
         config.services.removeAll { $0.id == id }
         AutomationKeychain.deleteSigningKey(for: id)
+    }
+
+    // MARK: Apps on the phone
+
+    /// Replaces an earlier connection to the same app. Rules name the app, so they carry on with the new one.
+    func connected(_ connection: AppConnection, secret: AppLinkSecret) throws {
+        try AutomationKeychain.setAppSecret(secret, for: connection.linkID)
+        if let old = config.connection(connection.id) { forget(old) }
+        config.connections = config.connections.filter { $0.id != connection.id } + [connection]
+        message = ("已连接「\(connection.profile.device)」上的\(connection.profile.name)", false)
+    }
+
+    func disconnect(_ connection: AppConnection) {
+        config.connections.removeAll { $0.id == connection.id }
+        forget(connection)
+    }
+
+    /// Tells the mailbox as well, which deletes everything that is still in it.
+    private func forget(_ connection: AppConnection) {
+        guard let secret = AutomationKeychain.appSecret(for: connection.linkID) else { return }
+        AutomationKeychain.deleteAppSecret(for: connection.linkID)
+        Task.detached { try? await AppLinkClient().disconnect(connection, secret) }
+    }
+
+    func syncApps() {
+        guard let engine else { return }
+        Task { await engine.syncAppsNow() }
     }
 
     func useSource(_ source: DigestSource?, keyBundle: WeChatKeyBundle?) {

@@ -6,10 +6,10 @@ setopt NULL_GLOB
 PROJECT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 SWIFT_TARGET="WeChatGroupExporter"
 EXEC_NAME="WeChatExportHelper"
-DISPLAY_NAME="微信聊天导出助手"
+DISPLAY_NAME="微信聊天助手"
 # Raise both for every release: people see VERSION, the updater compares BUILD_NUMBER.
-VERSION="1.1.2"
-BUILD_NUMBER="4"
+VERSION="1.2.1"
+BUILD_NUMBER="6"
 # Where installed copies look for updates, and the public half of the key that signs them.
 # The private half is in the login keychain (Sparkle account "wechat-export-helper").
 UPDATE_FEED_URL="https://wechat-export-helper.pages.dev/appcast.xml"
@@ -34,7 +34,7 @@ if [[ ! -f "$BIN_PATH" ]]; then
 fi
 
 echo "[2/5] Assembling macOS .app bundle at $APP_BUNDLE..."
-rm -rf "$DIST_DIR/GroupTrace.app" "$DIST_DIR"/GroupTrace-*.dmg "$DIST_DIR"/GroupTrace-*.pkg "$DIST_DIR/WeChatGroupExporter.app" "$APP_BUNDLE"
+rm -rf "$DIST_DIR/GroupTrace.app" "$DIST_DIR"/GroupTrace-*.dmg "$DIST_DIR"/GroupTrace-*.pkg "$DIST_DIR/WeChatGroupExporter.app" "$DIST_DIR/微信聊天导出助手.app" "$APP_BUNDLE"
 mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources" "$APP_BUNDLE/Contents/Frameworks"
 
 cp "$BIN_PATH" "$APP_BUNDLE/Contents/MacOS/$EXEC_NAME"

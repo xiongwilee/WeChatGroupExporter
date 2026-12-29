@@ -43,7 +43,7 @@ struct ContentView: View {
                 SettingsLink {
                     Label("设置", systemImage: "gearshape")
                 }
-                .help("微信数据、发件邮箱、外部服务和后台运行")
+                .help("微信数据、发件邮箱、连接和后台运行")
             }
         }
         .sheet(isPresented: $state.showSetupSheet) {
@@ -194,7 +194,7 @@ struct ContentView: View {
             }
 
             VStack(spacing: 6) {
-                Text("微信聊天导出助手")
+                Text("微信聊天助手")
                     .font(.title.bold())
                 Text("macOS 原生版 · 支持微信 4.2 / 4.x / 3.x · 按群/按消息精准导出 · 100% 不加密明文")
                     .font(.callout)

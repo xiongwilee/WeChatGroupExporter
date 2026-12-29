@@ -7,7 +7,7 @@ set -euo pipefail
 PROJECT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 PAGES_PROJECT="wechat-export-helper"
 SITE_URL="https://${PAGES_PROJECT}.pages.dev"
-DISPLAY_NAME="微信聊天导出助手"
+DISPLAY_NAME="微信聊天助手"
 APP_BUNDLE="$PROJECT_DIR/dist/${DISPLAY_NAME}.app"
 OUT="$PROJECT_DIR/dist/update"
 SIGN_UPDATE="$PROJECT_DIR/.build/artifacts/sparkle/Sparkle/bin/sign_update"

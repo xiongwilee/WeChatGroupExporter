@@ -138,6 +138,8 @@ public final class AutomationDatabase: @unchecked Sendable {
         try run("CREATE TABLE IF NOT EXISTS contents (id TEXT PRIMARY KEY, content TEXT, created_at REAL)")
         try run("CREATE INDEX IF NOT EXISTS deliveries_rule ON deliveries (rule_id, created_at)")
         try run("CREATE TABLE IF NOT EXISTS runs (action_id TEXT PRIMARY KEY, last_run REAL, checked_until INTEGER, result TEXT)")
+        // Added in 1.2.
+        try run("CREATE TABLE IF NOT EXISTS app_links (link TEXT PRIMARY KEY, profile TEXT, gone INTEGER)")
         try run("CREATE TABLE IF NOT EXISTS reply_checks (chat TEXT PRIMARY KEY, client TEXT, passed INTEGER)")
     }
 
@@ -326,7 +328,7 @@ public final class AutomationDatabase: @unchecked Sendable {
     /// After a crash: asking a service again is harmless, a mail or a WeChat message may already be out.
     func recoverInterrupted(now: Date) throws {
         let t = Value.real(now.timeIntervalSince1970)
-        try run("UPDATE deliveries SET state = 'pending', updated_at = ? WHERE state = 'running' AND kind IN ('service', 'ask')", [t])
+        try run("UPDATE deliveries SET state = 'pending', updated_at = ? WHERE state = 'running' AND kind IN ('service', 'ask', 'app')", [t])
         try run("UPDATE deliveries SET state = 'uncertain', note = '发送途中 App 退出了，无法确认是否已发出', updated_at = ? WHERE state IN ('running', 'sending')", [t])
     }
 
@@ -363,6 +365,25 @@ public final class AutomationDatabase: @unchecked Sendable {
     }
 
     func seedRun(actionID: UUID, _ run: ActionRun) throws { try setRun(actionID: actionID, run, replace: false) }
+
+    // MARK: Apps on the phone
+
+    /// Some message has reached the mailbox but the phone has not said yet what became of it.
+    func waitsForApp() throws -> Bool {
+        try !query("SELECT 1 FROM deliveries WHERE kind = 'app' AND state = 'succeeded' AND reply IS NULL LIMIT 1") { _ in 0 }.isEmpty
+    }
+
+    /// The engine notes here what it learned; the settings file belongs to the window.
+    func setAppStatus(link: String, profile: AppProfile?, gone: Bool) throws {
+        let json = try profile.map { String(decoding: try JSONEncoder().encode($0), as: UTF8.self) }
+        try run("INSERT INTO app_links VALUES (?, ?, ?) ON CONFLICT (link) DO UPDATE SET profile = COALESCE(excluded.profile, profile), gone = excluded.gone", [.text(link), .text(json), .int(gone ? 1 : 0)])
+    }
+
+    public func appStatus(link: String) throws -> (profile: AppProfile?, gone: Bool)? {
+        try query("SELECT profile, gone FROM app_links WHERE link = ?", [.text(link)]) { r in
+            (r.text(0).flatMap { try? JSONDecoder().decode(AppProfile.self, from: Data($0.utf8)) }, r.int(1) == 1)
+        }.first
+    }
 
     // MARK: Reply checks
 

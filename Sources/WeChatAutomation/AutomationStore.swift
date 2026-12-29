@@ -84,6 +84,7 @@ public struct AutomationStore: Sendable {
 public enum AutomationKeychain {
     static let smtpService = "com.local.wechat-export-helper.smtp"
     static let keysService = "com.local.wechat-export-helper.wechat-keys"
+    static let appService = "com.local.wechat-export-helper.app-link"
     static let signingService = "com.local.wechat-export-helper.service-signing"
 
     public static func smtpPassword(for username: String) -> String? {
@@ -114,14 +115,26 @@ public enum AutomationKeychain {
         try write(Data(bytes.map { String(format: "%02x", $0) }.joined().utf8), service: signingService, account: serviceID.uuidString)
     }
 
-    public static func deleteSigningKey(for serviceID: UUID) {
+    public static func deleteSigningKey(for serviceID: UUID) { delete(service: signingService, account: serviceID.uuidString) }
+
+    public static func appSecret(for linkID: String) -> AppLinkSecret? {
+        read(service: appService, account: linkID).flatMap { try? JSONDecoder().decode(AppLinkSecret.self, from: $0) }
+    }
+
+    public static func setAppSecret(_ secret: AppLinkSecret, for linkID: String) throws {
+        try write(try JSONEncoder().encode(secret), service: appService, account: linkID)
+    }
+
+    public static func deleteAppSecret(for linkID: String) { delete(service: appService, account: linkID) }
+
+    private static func delete(service: String, account: String) {
         #if DEBUG
-        if debugDirectory != nil { return }
+        if let dir = debugDirectory { return (try? FileManager.default.removeItem(at: dir.appendingPathComponent("\(service)-\(account)"))) ?? () }
         #endif
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: signingService,
-            kSecAttrAccount as String: serviceID.uuidString,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
         ]
         SecItemDelete(query as CFDictionary)
     }

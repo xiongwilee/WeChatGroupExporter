@@ -43,6 +43,11 @@ public struct RuleAction: Codable, Hashable, Identifiable, Sendable {
         case service
         /// Ask a service for an answer and reply in the group the question came from.
         case ask
+        /// Hand the message to an app on the person's own phone, for one of the uses that app offers.
+        case app
+
+        /// Goes to someone else's program: only for groups picked one by one, never for my own messages.
+        public var isService: Bool { self == .service || self == .ask }
     }
 
     public var id: UUID
@@ -63,6 +68,19 @@ public struct RuleAction: Codable, Hashable, Identifiable, Sendable {
     public var sendsEverything: Bool {
         get { everything ?? false }
         set { everything = newValue }
+    }
+
+    // App
+    public var appID: String?
+    public var useID: String?
+    /// By the id of the option in `AppUse`.
+    public var options: [String: String]?
+
+    public static func app(_ app: ConnectableApp, use: String) -> RuleAction {
+        var action = RuleAction(kind: .app)
+        action.appID = app.id
+        action.useID = use
+        return action
     }
 
     public init(id: UUID = UUID(), kind: Kind, recipients: [String] = [], schedule: DigestSchedule? = nil, serviceID: UUID? = nil,
@@ -193,6 +211,40 @@ public struct AutomationConfig: Codable, Hashable, Sendable {
     var drafts: [AutomationRule]?
     /// Days that records and the messages in them are kept.
     var recordDays: Int?
+    /// Apps on the phone. (Optional: absent in files from before 1.2.)
+    var apps: [AppConnection]?
+
+    public var connections: [AppConnection] {
+        get { apps ?? [] }
+        set { apps = newValue.isEmpty ? nil : newValue }
+    }
+
+    public func connection(_ appID: String?) -> AppConnection? { connections.first { $0.id == appID } }
+
+    /// The use an action refers to, as the connected app declares it or, before connecting, as expected.
+    public func use(of action: RuleAction) -> AppUse? {
+        let uses = connection(action.appID)?.profile.uses ?? ConnectableApp.all.first { $0.id == action.appID }?.expected
+        return uses?.first { $0.id == action.useID }
+    }
+
+    public func appName(_ action: RuleAction) -> String {
+        connection(action.appID)?.profile.name ?? ConnectableApp.all.first { $0.id == action.appID }?.name ?? "手机上的应用"
+    }
+
+    /// "北北熊成长 · 成长记（小满）"
+    public func appTarget(_ action: RuleAction) -> String {
+        let picked = (use(of: action)?.options ?? []).filter(\.isChoice).compactMap { o in o.choices?.first { $0.id == action.options?[o.id] }?.name }
+        return "\(appName(action)) · \(use(of: action)?.title ?? "")" + (picked.isEmpty ? "" : "（\(picked.joined(separator: "、"))）")
+    }
+
+    /// Fills in what leaves no choice, for example the only child.
+    public func withDefaults(_ action: RuleAction) -> RuleAction {
+        var action = action
+        for o in use(of: action)?.options ?? [] where o.isChoice && action.options?[o.id] == nil {
+            if let choices = o.choices, choices.count == 1 { action.options = (action.options ?? [:]).merging([o.id: choices[0].id]) { $1 } }
+        }
+        return action
+    }
 
     public static let recordDayChoices = [1, 7, 30, 90]
     public var keepsRecordsForDays: Int {
@@ -296,7 +348,21 @@ public struct AutomationConfig: Codable, Hashable, Sendable {
                 if rule.scope.mode == .all || rule.scope.chats.contains(where: { !$0.isGroup }) {
                     out.append(action.kind == .ask ? "自动回答要逐个选择群聊" : "发给服务要逐个选择群聊")
                 }
+            case .app: break
             }
+        }
+        for action in rule.actions where action.kind == .app {
+            if let connection = connection(action.appID) {
+                if connection.gone { out.append("重新连接「\(connection.profile.name)」") }
+                if let use = use(of: action) {
+                    for o in use.options ?? [] where o.isChoice && !(o.choices ?? []).contains(where: { $0.id == action.options?[o.id] }) { out.append("选择\(o.title)") }
+                } else {
+                    out.append("把手机上的「\(connection.profile.name)」更新到支持这个用途的版本")
+                }
+            } else {
+                out.append("连接手机上的「\(appName(action))」")
+            }
+            if rule.scope.mode == .all { out.append("逐个选择聊天") }
         }
         let asks = rule.actions.filter { $0.kind == .ask }
         if !asks.isEmpty {

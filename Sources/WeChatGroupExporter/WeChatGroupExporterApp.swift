@@ -95,7 +95,7 @@ struct WeChatGroupExporterApp: App {
     }
 
     var body: some Scene {
-        Window("微信聊天导出助手", id: AppDelegate.mainWindowID) {
+        Window("微信聊天助手", id: AppDelegate.mainWindowID) {
             ContentView(state: appState)
                 .frame(minWidth: 980, minHeight: 640)
                 .onAppear { AppDelegate.openMainWindow = { openWindow(id: AppDelegate.mainWindowID) } }

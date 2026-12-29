@@ -61,7 +61,6 @@ private struct RuleRow: View {
 
     private var caption: (text: String, color: Color) {
         if hasProblem { return ("还没设置完", .orange) }
-        if hasDraft { return ("有修改未保存", .orange) }
         return (enabled ? rule.actionSummary : "未启用", .secondary)
     }
 
@@ -72,6 +71,9 @@ private struct RuleRow: View {
                 Text(rule.name).fontWeight(.medium).lineLimit(1)
                 Text(caption.text).font(.caption).foregroundStyle(caption.color).lineLimit(1)
             }
+            Spacer(minLength: 4)
+            Image(systemName: "pencil").font(.caption).foregroundStyle(.secondary).opacity(hasDraft ? 1 : 0)
+                .help("有修改未保存").accessibilityLabel("有修改未保存").accessibilityHidden(!hasDraft)
         }
         .padding(.vertical, 2)
         .accessibilityElement(children: .combine)
@@ -85,6 +87,7 @@ extension AutomationRule {
             case .email: action.schedule.map { "邮件（\($0.summary)）" } ?? "邮件"
             case .service: "发给服务"
             case .ask: "回答"
+            case .app: "记到手机"
             }
         }.joined(separator: " + ")
     }
@@ -206,6 +209,7 @@ struct ActivityView: View {
                 Divider()
                 if automation.deliveries.isEmpty {
                     ContentUnavailableView("还没有动态", systemImage: "tray", description: Text("有消息匹配规则后，处理结果会显示在这里"))
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
                     List {
                         if !waiting.isEmpty {
@@ -242,6 +246,7 @@ struct RuleHistory: View {
         VStack(spacing: 0) {
             if list.isEmpty {
                 ContentUnavailableView("还没有发送记录", systemImage: "tray", description: Text("有消息匹配这条规则后，发了什么、发到哪里都会记在这里"))
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 List {
                     let waiting = list.filter(\.needsAttention)
@@ -256,9 +261,9 @@ struct RuleHistory: View {
             HStack {
                 RecordFooter(automation: automation)
                 Spacer()
-                Button("清空记录...") { confirmClear = true }.controlSize(.small).disabled(!list.contains { [.succeeded, .skipped].contains($0.state) })
+                Button("清空记录...") { confirmClear = true }.disabled(!list.contains { [.succeeded, .skipped].contains($0.state) })
             }
-            .padding(.horizontal, 8)
+            .padding(.leading, 8).padding(.trailing, 16).frame(height: 48)
         }
         .onAppear(perform: load)
         .onChange(of: automation.deliveries) { load() }
@@ -403,7 +408,7 @@ private struct RecordRow: View {
             Text(delivery.createdAt.formatted(date: .omitted, time: .shortened)).font(.caption.monospacedDigit()).foregroundStyle(.secondary).frame(width: 60, alignment: .leading)
             VStack(alignment: .leading, spacing: 2) {
                 Text(deliveries.count > 1 ? "\(deliveries.count) 条消息" : delivery.text ?? delivery.note ?? delivery.ruleName).lineLimit(1)
-                Text([chats, delivery.senderName, showsRule ? delivery.ruleName : nil, delivery.text == nil ? nil : delivery.note]
+                Text([chats, delivery.senderName, showsRule ? delivery.ruleName : nil, delivery.text == nil ? nil : delivery.kind == .app ? delivery.reply ?? delivery.note : delivery.note]
                     .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "))
                     .font(.caption).foregroundStyle(.secondary).lineLimit(1)
             }
@@ -421,8 +426,8 @@ private struct RecordRow: View {
     private var detail: some View {
         VStack(alignment: .leading, spacing: 10) {
             if deliveries.count == 1, let text = delivery.text { field("收到的消息", text) }
-            if let content { field(sentTitle, content, code: delivery.kind != .email) }
-            if let reply = delivery.reply { field(delivery.state == .succeeded ? "回到群里的内容" : "服务给的回答", reply) }
+            if let content { field(sentTitle, content, code: delivery.kind.isService) }
+            if let reply = delivery.reply { field(delivery.kind == .app ? "手机的整理结果" : delivery.state == .succeeded ? "回到群里的内容" : "服务给的回答", reply) }
             if content == nil && delivery.reply == nil {
                 Text(delivery.state == .skipped ? "没有发出任何内容" : "这条记录没有保存发送内容").font(.caption).foregroundStyle(.secondary)
             }
@@ -441,6 +446,7 @@ private struct RecordRow: View {
         case .email: "发出的邮件"
         case .service: "发给「\(delivery.targetName)」的内容"
         case .ask: "向「\(delivery.targetName)」提问的内容"
+        case .app: "加密发给「\(delivery.targetName)」的内容"
         }
     }
 
@@ -473,6 +479,8 @@ private struct RecordRow: View {
             case .email: ("已发邮件", "checkmark", .green)
             case .service: ("已发给\(delivery.targetName)", "checkmark", .green)
             case .ask: (delivery.reply == nil ? "已处理" : "已回答", "checkmark", .green)
+            // The mailbox has it; the phone picks it up when it is next online.
+            case .app: delivery.reply == nil ? ("已送出，等手机整理", "iphone", .secondary) : ("已整理", "checkmark", .green)
             }
         case .skipped: ("未执行", "minus", .secondary)
         case .pending: (delivery.attempts > 0 ? "等待重试" : "等待执行", "clock", .orange)
