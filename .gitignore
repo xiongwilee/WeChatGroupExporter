@@ -18,3 +18,6 @@ all_keys.json
 *.db-wal
 *.db-shm
 exports/
+
+# Cloudflare CLI cache
+.wrangler/

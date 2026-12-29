@@ -294,6 +294,27 @@ public struct FileAttachment: Hashable, Codable, Sendable {
     }
 }
 
+/// Mention data taken from the message's own metadata, never guessed from the text.
+public enum MentionInfo: Hashable, Sendable {
+    /// The metadata is missing, so nothing can be said.
+    case unknown
+    /// The accounts this message mentions (possibly none).
+    case mentioned([String])
+
+    /// Reads `<atuserlist>` from the `source` column of a WeChat 4.x message.
+    public static func parse(source: String) -> MentionInfo {
+        guard source.contains("<msgsource") else { return .unknown }
+        guard let open = source.range(of: "<atuserlist>"),
+              let close = source.range(of: "</atuserlist>", range: open.upperBound..<source.endIndex) else {
+            return .mentioned([])
+        }
+        let list = source[open.upperBound..<close.lowerBound]
+            .replacingOccurrences(of: "<![CDATA[", with: "")
+            .replacingOccurrences(of: "]]>", with: "")
+        return .mentioned(list.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })
+    }
+}
+
 public struct ChatMessage: Identifiable, Hashable, Codable, Sendable {
     public var id: String { "\(shardName)_\(localID)_\(serverID)_\(timestamp)" }
     public let localID: Int64
@@ -314,6 +335,13 @@ public struct ChatMessage: Identifiable, Hashable, Codable, Sendable {
     public let file: FileAttachment?
     public let rawXML: String?
     public let shardName: String
+    /// What WeChat itself recorded about who was mentioned. Not part of exports.
+    public var mentionInfo: MentionInfo = .unknown
+
+    private enum CodingKeys: String, CodingKey {
+        case localID, serverID, sortSeq, timestamp, isoTime, localTime, groupID, groupName, sender, messageType
+        case subType, messageTypeLabel, content, quoted, link, file, rawXML, shardName
+    }
 
     public init(
         localID: Int64,

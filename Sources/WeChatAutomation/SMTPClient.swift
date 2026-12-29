@@ -8,6 +8,9 @@ public struct MailMessage: Sendable, Hashable {
     public var text: String
     public var html: String?
 
+    /// For the history.
+    var record: String { "收件人：\(to.joined(separator: "、"))\n主题：\(subject)\n\n\(text)" }
+
     public init(fromName: String, fromAddress: String, to: [String], subject: String, text: String, html: String? = nil) {
         self.fromName = fromName
         self.fromAddress = fromAddress
@@ -24,6 +27,8 @@ public enum SMTPError: LocalizedError, Sendable {
     case server(step: String, code: Int, message: String)
     case invalidAddress(String)
     case notConfigured(String)
+    /// The connection broke after the message was handed over, so it may or may not have been delivered.
+    case unconfirmed(String)
 
     public var errorDescription: String? {
         switch self {
@@ -31,6 +36,7 @@ public enum SMTPError: LocalizedError, Sendable {
         case .timeout(let step): return "邮件服务器响应超时（\(step)）"
         case .invalidAddress(let a): return "邮箱地址不正确：\(a)"
         case .notConfigured(let m): return m
+        case .unconfirmed(let m): return "邮件可能已经发出，但没有收到服务器确认：\(m)"
         case .server(let step, let code, let message):
             if code == 535 || code == 534 || (step == "登录" && code >= 500) {
                 return "登录被拒绝（\(code)）：账号或授权码不对。注意这里要填邮箱的 SMTP 授权码，不是登录密码。服务器说：\(message)"
@@ -84,8 +90,14 @@ public enum SMTPClient {
             _ = try conn.command("RCPT TO:<\(r)>", expect: [250, 251], step: "收件人 \(r)")
         }
         _ = try conn.command("DATA", expect: [354], step: "DATA")
-        try conn.write(MIMEBuilder.dotStuff(MIMEBuilder.render(message)) + "\r\n.\r\n")
-        _ = try conn.expect([250], step: "发送正文")
+        do {
+            try conn.write(MIMEBuilder.dotStuff(MIMEBuilder.render(message)) + "\r\n.\r\n")
+            _ = try conn.expect([250], step: "发送正文")
+        } catch let error as SMTPError {
+            // An explicit rejection is certain; a lost connection is not.
+            if case .server = error { throw error }
+            throw SMTPError.unconfirmed(error.localizedDescription)
+        }
         _ = try? conn.command("QUIT", expect: [221], step: "QUIT")
     }
 

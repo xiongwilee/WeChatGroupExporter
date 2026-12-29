@@ -1,4 +1,5 @@
 import SwiftUI
+import WeChatAutomation
 import WeChatExporterCore
 
 struct ContentView: View {
@@ -7,20 +8,31 @@ struct ContentView: View {
 
     var body: some View {
         NavigationSplitView {
-            sidebarView
-                .navigationSplitViewColumnWidth(min: 290, ideal: 330, max: 420)
+            VStack(spacing: 0) {
+                Picker("", selection: $state.section) {
+                    ForEach(AppSection.allCases) { section in
+                        Text(section == .automation && state.automation.attentionCount > 0 ? "\(section.rawValue) (\(state.automation.attentionCount))" : section.rawValue).tag(section)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .padding(10)
+                switch state.section {
+                case .chats: sidebarView
+                case .automation: AutomationSidebar(automation: state.automation)
+                }
+            }
+            .frame(maxHeight: .infinity, alignment: .top)
+            .navigationSplitViewColumnWidth(min: 290, ideal: 330, max: 420)
         } detail: {
-            detailView
+            switch state.section {
+            case .chats: detailView
+            case .automation: AutomationDetail(state: state, automation: state.automation)
+            }
         }
         .toolbar {
             ToolbarItemGroup(placement: .automatic) {
-                Button {
-                    state.showSetupSheet = true
-                } label: {
-                    Label("数据源 / 解密", systemImage: "key.viewfinder")
-                }
-
-                if state.hasLoadedData {
+                if state.hasLoadedData, state.section == .chats {
                     Button {
                         state.showAnnualReportSheet = true
                     } label: {
@@ -28,21 +40,10 @@ struct ContentView: View {
                     }
                     .help("生成微信年度总结网页")
                 }
-
-                Button {
-                    state.showDigestSheet = true
-                } label: {
-                    Label("邮件提醒", systemImage: "envelope.badge")
+                SettingsLink {
+                    Label("设置", systemImage: "gearshape")
                 }
-                .help("按规则定时检索聊天，有匹配就发邮件")
-
-                if !state.hasLoadedData {
-                    Button {
-                        state.loadEncryptedDemoDataset()
-                    } label: {
-                        Label("体验演示数据", systemImage: "sparkles")
-                    }
-                }
+                .help("微信数据、发件邮箱、外部服务和后台运行")
             }
         }
         .sheet(isPresented: $state.showSetupSheet) {
@@ -50,9 +51,6 @@ struct ContentView: View {
         }
         .sheet(isPresented: $state.showAnnualReportSheet) {
             AnnualReportSheet(state: state)
-        }
-        .sheet(isPresented: $state.showDigestSheet) {
-            DigestSheet(state: state, model: state.digest)
         }
     }
 
@@ -75,7 +73,7 @@ struct ContentView: View {
                     }
                 }
                 Spacer()
-                Button("切换") {
+                Button(state.hasLoadedData ? "切换" : "连接") {
                     state.showSetupSheet = true
                 }
                 .controlSize(.mini)
@@ -134,7 +132,7 @@ struct ContentView: View {
                 ContentUnavailableView(
                     state.hasLoadedData ? "无匹配群聊" : "尚未加载微信数据",
                     systemImage: state.hasLoadedData ? "magnifyingglass" : "bubble.left.and.bubble.right",
-                    description: Text(state.hasLoadedData ? "请尝试调整搜索关键词" : "点击右上角「数据源 / 解密」载入本机微信或体验演示数据")
+                    description: Text(state.hasLoadedData ? "请尝试调整搜索关键词" : "在右侧连接本机微信，或体验演示数据")
                 )
             } else {
                 List(state.filteredGroups, selection: Binding(
@@ -321,6 +319,21 @@ struct ContentView: View {
                 }
             }
             Spacer()
+            let watching = state.automation.config.rules.filter { rule in rule.scope.mode == .selected && rule.scope.chats.contains { $0.id == group.id } }
+            if !watching.isEmpty {
+                Menu {
+                    ForEach(watching) { rule in
+                        Button(rule.name) {
+                            state.automation.selection = .rule(rule.id)
+                            state.section = .automation
+                        }
+                    }
+                } label: {
+                    Label("\(watching.count) 条规则", systemImage: "bolt")
+                }
+                .fixedSize()
+                .help("查看用到这个群的自动化规则")
+            }
             Button {
                 showMembersPopover.toggle()
             } label: {
@@ -440,6 +453,14 @@ struct ContentView: View {
                 }
 
                 Spacer()
+
+                Button {
+                    state.automateCurrentFilter()
+                } label: {
+                    Label("以后自动处理这类消息", systemImage: "bolt")
+                }
+                .controlSize(.small)
+                .help("用当前的群、搜索词和发送者新建一条自动化规则")
             }
         }
         .padding(.horizontal, 16)

@@ -297,7 +297,9 @@ public enum DemoDatasetBuilder {
             create_time INTEGER,
             status INTEGER,
             message_content BLOB,
-            WCDB_CT_message_content INTEGER DEFAULT 0
+            WCDB_CT_message_content INTEGER DEFAULT 0,
+            source TEXT,
+            WCDB_CT_source INTEGER DEFAULT 0
         );
         """)
     }

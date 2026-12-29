@@ -490,13 +490,15 @@ public enum SQLCipherDecryptor {
         // Apply encrypted WAL frames if a .db-wal file exists alongside sourceURL
         let walURL = URL(fileURLWithPath: sourceURL.path + "-wal")
         var walFramesApplied = 0
+        var overlaidPages = Set<UInt32>()
         if fm.fileExists(atPath: walURL.path) {
             walFramesApplied = try applyEncryptedWAL(
                 walURL: walURL,
                 toPlaintextHandle: outHandle,
                 encKey: encKey,
                 macKey: macKey,
-                spec: spec
+                spec: spec,
+                overlaidPages: &overlaidPages
             )
         }
 
@@ -514,12 +516,13 @@ public enum SQLCipherDecryptor {
     }
 
     /// Decrypts committed SQLCipher WAL frames and patches them directly into the plaintext SQLite file.
-    private static func applyEncryptedWAL(
+    static func applyEncryptedWAL(
         walURL: URL,
         toPlaintextHandle outHandle: FileHandle,
         encKey: Data,
         macKey: Data,
-        spec: SQLCipherSpec
+        spec: SQLCipherSpec,
+        overlaidPages: inout Set<UInt32>
     ) throws -> Int {
         let walData = try Data(contentsOf: walURL)
         guard walData.count >= 32 else { return 0 }
@@ -603,6 +606,7 @@ public enum SQLCipherDecryptor {
                     let fileOffset = UInt64(frame.pgno - 1) * UInt64(spec.pageSize)
                     try outHandle.seek(toOffset: fileOffset)
                     try outHandle.write(contentsOf: frame.decryptedPage)
+                    overlaidPages.insert(frame.pgno)
                     totalApplied += 1
                 }
                 let expectedLength = UInt64(dbSizeAfterCommit) * UInt64(spec.pageSize)
@@ -616,7 +620,7 @@ public enum SQLCipherDecryptor {
         return totalApplied
     }
 
-    private static func normalizeJournalModeHeader(handle: FileHandle) throws {
+    static func normalizeJournalModeHeader(handle: FileHandle) throws {
         try handle.seek(toOffset: 18)
         guard let modeBytes = try handle.read(upToCount: 2), modeBytes.count == 2 else { return }
         if modeBytes[0] == 2 || modeBytes[1] == 2 {

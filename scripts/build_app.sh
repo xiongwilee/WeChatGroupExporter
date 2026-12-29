@@ -7,7 +7,13 @@ PROJECT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 SWIFT_TARGET="WeChatGroupExporter"
 EXEC_NAME="WeChatExportHelper"
 DISPLAY_NAME="微信聊天导出助手"
-VERSION="1.0.0"
+# Raise both for every release: people see VERSION, the updater compares BUILD_NUMBER.
+VERSION="1.1.2"
+BUILD_NUMBER="4"
+# Where installed copies look for updates, and the public half of the key that signs them.
+# The private half is in the login keychain (Sparkle account "wechat-export-helper").
+UPDATE_FEED_URL="https://wechat-export-helper.pages.dev/appcast.xml"
+UPDATE_PUBLIC_KEY="RWjh+NmqW91TPuw7OXz+1vKdD6WZYZllaSfOTtvm/nw="
 DIST_DIR="$PROJECT_DIR/dist"
 APP_BUNDLE="$DIST_DIR/${DISPLAY_NAME}.app"
 PKG_PATH="$DIST_DIR/${DISPLAY_NAME}-${VERSION}-macOS-arm64.pkg"
@@ -51,6 +57,13 @@ for ZSTD_LIB in \
   fi
 done
 
+echo "      Embedding Sparkle.framework (updates)"
+SPARKLE="$PROJECT_DIR/.build/artifacts/sparkle/Sparkle/Sparkle.xcframework/macos-arm64_x86_64/Sparkle.framework"
+cp -R "$SPARKLE" "$APP_BUNDLE/Contents/Frameworks/"
+SPARKLE="$APP_BUNDLE/Contents/Frameworks/Sparkle.framework"
+# Only sandboxed apps need the XPC services.
+rm -rf "$SPARKLE/XPCServices" "$SPARKLE/Versions/B/XPCServices"
+
 cat > "$APP_BUNDLE/Contents/Info.plist" << EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -75,7 +88,20 @@ cat > "$APP_BUNDLE/Contents/Info.plist" << EOF
     <key>CFBundleShortVersionString</key>
     <string>${VERSION}</string>
     <key>CFBundleVersion</key>
-    <string>1</string>
+    <string>${BUILD_NUMBER}</string>
+    <key>SUFeedURL</key>
+    <string>${UPDATE_FEED_URL}</string>
+    <key>SUPublicEDKey</key>
+    <string>${UPDATE_PUBLIC_KEY}</string>
+    <key>SUEnableAutomaticChecks</key>
+    <true/>
+    <key>SUVerifyUpdateBeforeExtraction</key>
+    <true/>
+    <key>NSAppTransportSecurity</key>
+    <dict>
+        <key>NSAllowsLocalNetworking</key>
+        <true/>
+    </dict>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>NSHighResolutionCapable</key>
@@ -98,7 +124,7 @@ NOTARY_PROFILE="${NOTARY_PROFILE:-WeChatExportHelper}"
 if [[ -n "$SIGN_IDENTITY" ]]; then
   echo "[3/5] Signing with \"$SIGN_IDENTITY\" (hardened runtime, secure timestamp)..."
   # Sign nested code first, then the app itself.
-  for LIB in "$APP_BUNDLE"/Contents/Frameworks/*.dylib; do
+  for LIB in "$APP_BUNDLE"/Contents/Frameworks/*.dylib "$SPARKLE/Versions/B/Autoupdate" "$SPARKLE/Versions/B/Updater.app" "$SPARKLE"; do
     codesign --force --timestamp --options runtime --sign "$SIGN_IDENTITY" "$LIB"
   done
   codesign --force --timestamp --options runtime --sign "$SIGN_IDENTITY" "$APP_BUNDLE"

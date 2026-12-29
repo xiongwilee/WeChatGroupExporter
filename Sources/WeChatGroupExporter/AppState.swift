@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import Observation
+import WeChatAutomation
 import WeChatExporterCore
 
 enum GroupSortOption: String, CaseIterable, Identifiable {
@@ -11,9 +12,21 @@ enum GroupSortOption: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+enum AppSection: String, CaseIterable, Identifiable {
+    case chats = "聊天"
+    case automation = "自动化"
+
+    var id: String { rawValue }
+}
+
 @MainActor
 @Observable
 final class AppState {
+    static let shared = AppState()
+
+    var section: AppSection = .chats
+    let automation = AutomationController()
+
     // Environment & Source
     var environment: LocalWeChatEnvironment
     var activeSourceLabel: String = "未加载数据源"
@@ -73,10 +86,7 @@ final class AppState {
     private var annualReportTask: Task<Void, Never>?
     var defaultOutputKeyURL: URL
 
-    // Email digest
-    var showDigestSheet: Bool = false
-    let digest = DigestViewModel()
-    /// What was loaded last, so the background job can reopen the same data.
+    /// What was loaded last, so the automation can read the same data.
     var lastLoadedSource: DigestSource?
     var lastLoadedKeyBundle: WeChatKeyBundle?
 
@@ -226,6 +236,15 @@ final class AppState {
 
     // MARK: - Actions
 
+    /// Turns what is being looked at into a rule: this chat, the search words and the chosen sender.
+    func automateCurrentFilter() {
+        guard let group = activeGroup else { return }
+        let word = messageSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let sender = activeSenders.first { $0.wxid == selectedSenderWxid }?.name
+        automation.addRule(.keyword, chat: group, keywords: word.isEmpty ? [] : [word], senders: sender.map { [$0] } ?? [])
+        section = .automation
+    }
+
     func refreshLocalEnvironment() {
         environment = KeyExtractionService.inspectLocalEnvironment()
     }
@@ -354,7 +373,8 @@ final class AppState {
                 self.decryptLogs = report.details
                 try await self.openDecryptedWorkspace(
                     url: report.workspaceURL,
-                    label: "\(sourceLabel)（已解密 \(report.decryptedCount) 库）"
+                    label: "\(sourceLabel)（已解密 \(report.decryptedCount) 库）",
+                    accountFolder: sourceStorageURL.lastPathComponent == "db_storage" ? sourceStorageURL.deletingLastPathComponent().lastPathComponent : nil
                 )
                 self.lastLoadedSource = DigestSource(kind: .account, path: sourceStorageURL.path, label: sourceLabel)
                 self.lastLoadedKeyBundle = bundle
@@ -410,7 +430,8 @@ final class AppState {
                 self.decryptLogs = report.details
                 try await self.openDecryptedWorkspace(
                     url: workspace,
-                    label: "内置演示数据（实时 SQLCipher 4 + Zstd 解密）"
+                    label: "内置演示数据（实时 SQLCipher 4 + Zstd 解密）",
+                    accountFolder: "wxid_me_0001"
                 )
                 self.lastLoadedSource = DigestSource(kind: .demo, label: "内置演示数据")
                 self.lastLoadedKeyBundle = nil
@@ -423,9 +444,11 @@ final class AppState {
         }
     }
 
-    private func openDecryptedWorkspace(url: URL, label: String) async throws {
+    /// - Parameter accountFolder: name of the WeChat account folder, which tells which messages are mine.
+    private func openDecryptedWorkspace(url: URL, label: String, accountFolder: String? = nil) async throws {
         let (newReader, loadedGroups) = try await Task.detached(priority: .userInitiated) {
             let reader = try WeChatDatabaseReader(decryptedDirectoryURL: url)
+            reader.identifySelf(accountFolderName: accountFolder)
             let groups = try reader.loadGroupChats()
             return (reader, groups)
         }.value

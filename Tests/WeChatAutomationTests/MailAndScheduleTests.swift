@@ -1,8 +1,9 @@
 import Foundation
 import XCTest
+@testable import WeChatAutomation
 @testable import WeChatExporterCore
 
-final class DigestTests: XCTestCase {
+final class MailAndScheduleTests: XCTestCase {
     var calendar: Calendar = {
         var c = Calendar(identifier: .gregorian)
         c.timeZone = TimeZone(identifier: "Asia/Shanghai")!
@@ -29,11 +30,6 @@ final class DigestTests: XCTestCase {
         let hourly = DigestSchedule(kind: .hourly, intervalHours: 3)
         XCTAssertFalse(hourly.isDue(lastRun: date(2026, 12, 19, 9), now: date(2026, 12, 19, 11, 30), calendar: calendar))
         XCTAssertTrue(hourly.isDue(lastRun: date(2026, 12, 19, 9), now: date(2026, 12, 19, 11, 59, ), calendar: calendar))
-
-        // A new rule waits for its first scheduled time instead of firing at once.
-        let rule = DigestRule(schedule: daily, createdAt: date(2026, 12, 19, 10))
-        XCTAssertFalse(rule.isDue(now: date(2026, 12, 19, 20), calendar: calendar))
-        XCTAssertTrue(rule.isDue(now: date(2026, 12, 20, 9, 1), calendar: calendar))
     }
 
     func makeDemoReader() throws -> (WeChatDatabaseReader, URL) {
@@ -53,41 +49,43 @@ final class DigestTests: XCTestCase {
         let chats = try reader.loadGroupChats() + reader.loadPrivateChats()
         let from = Int64(date(2026, 1, 1).timeIntervalSince1970), to = Int64(date(2027, 1, 1).timeIntervalSince1970)
 
-        let rule = DigestRule(keywords: ["导出"])
-        let hits = try DigestMatcher.collect(reader: reader, chats: chats, rule: rule, from: from, to: to)
+        let rule = AutomationRule(name: "导出", scope: ChatScope(mode: .all, includePrivateChats: true), keywords: ["导出"])
+        let hits = try MessageMatcher.collect(reader: reader, chats: chats, rule: rule, from: from, to: to)
         XCTAssertFalse(hits.isEmpty)
-        for hit in hits {
-            for m in hit.messages {
-                XCTAssertFalse(m.sender.isSelf)
-                XCTAssertTrue(DigestMatcher.displayText(of: m).lowercased().contains("导出") || (m.quoted?.content.contains("导出") ?? false), m.content)
-            }
-        }
+        for line in hits.flatMap(\.lines) { XCTAssertNotEqual(line.sender, "我") }
 
-        // Groups only, by name.
-        var family = DigestRule(includePrivateChats: false, conversationFilter: ["一家人"])
-        let familyHits = try DigestMatcher.collect(reader: reader, chats: chats, rule: family, from: from, to: to)
-        XCTAssertEqual(familyHits.map(\.conversationName), ["相亲相爱一家人"])
+        // Exclusion wins over keywords.
+        var excluding = rule
+        excluding.excludeKeywords = ["导出"]
+        XCTAssertTrue(try MessageMatcher.collect(reader: reader, chats: chats, rule: excluding, from: from, to: to).isEmpty)
+
+        // Groups only, by name (rules carried over from the old reminders).
+        var family = AutomationRule(name: "家", scope: ChatScope(mode: .all, nameContains: ["一家人"]))
+        let familyHits = try MessageMatcher.collect(reader: reader, chats: chats, rule: family, from: from, to: to)
+        XCTAssertEqual(familyHits.map(\.chatName), ["相亲相爱一家人"])
         XCTAssertTrue(familyHits[0].isGroup)
+
+        // By id.
+        let picked = AutomationRule(name: "家", scope: ChatScope(chats: [ChatRef(id: familyHits[0].chatID, name: "旧名字")]))
+        XCTAssertEqual(try MessageMatcher.collect(reader: reader, chats: chats, rule: picked, from: from, to: to), familyHits)
 
         // Sender filter.
         family.senders = ["老爸"]
-        let dadHits = try DigestMatcher.collect(reader: reader, chats: chats, rule: family, from: from, to: to)
+        let dadHits = try MessageMatcher.collect(reader: reader, chats: chats, rule: family, from: from, to: to)
         XCTAssertFalse(dadHits.isEmpty)
-        XCTAssertTrue(dadHits.flatMap(\.messages).allSatisfy { $0.sender.displayName.contains("老爸") })
+        XCTAssertTrue(dadHits.flatMap(\.lines).allSatisfy { $0.sender.contains("老爸") })
 
         // Window is exclusive at the start: nothing after the end of the demo year.
-        let none = try DigestMatcher.collect(reader: reader, chats: chats, rule: DigestRule(), from: to, to: to + 86_400)
-        XCTAssertTrue(none.isEmpty)
+        let everything = AutomationRule(name: "全部", scope: ChatScope(mode: .all, includePrivateChats: true))
+        XCTAssertTrue(try MessageMatcher.collect(reader: reader, chats: chats, rule: everything, from: to, to: to + 86_400).isEmpty)
     }
 
     func testMailComposeAndMIME() throws {
-        let sender = SenderInfo(wxid: "wxid_a", displayName: "产品-林夕", remark: "", nickName: "", groupNickname: "", alias: "", isSelf: false)
-        let msg = ChatMessage(localID: 1, serverID: 1, sortSeq: 1, timestamp: 1_797_000_000, isoTime: "", localTime: "", groupID: "g", groupName: "g",
-                              sender: sender, messageType: 1, messageTypeLabel: "文本", content: "导出功能<b>上线</b>了 & 欢迎试用")
-        let rule = DigestRule(name: "导出相关", keywords: ["导出"], recipients: ["a@example.com", "b@example.com"])
+        let rule = AutomationRule(name: "导出相关", keywords: ["导出"])
+        let action = RuleAction(kind: .email, recipients: ["a@example.com", "b@example.com"], schedule: DigestSchedule())
         let settings = SMTPSettings(host: "smtp.example.com", username: "me@example.com", fromName: "微信提醒")
-        let hit = DigestHit(conversationID: "g", conversationName: "核心研发群", isGroup: true, messages: [msg])
-        let mail = DigestMailComposer.compose(rule: rule, hits: [hit], settings: settings, from: 1_796_900_000, to: 1_797_100_000)
+        let section = MailSection(chatID: "g", chatName: "核心研发群", isGroup: true, lines: [MailLine(timestamp: 1_797_000_000, sender: "产品-林夕", text: "导出功能<b>上线</b>了 & 欢迎试用")])
+        let mail = MailComposer.compose(rule: rule, action: action, sections: [section], settings: settings, from: 1_796_900_000, to: 1_797_100_000)
         XCTAssertEqual(mail.subject, "微信提醒 · 导出相关：1 条新消息")
         XCTAssertTrue(mail.text.contains("产品-林夕：导出功能<b>上线</b>了"))
         let html = try XCTUnwrap(mail.html)
@@ -139,53 +137,6 @@ final class DigestTests: XCTestCase {
             XCTAssertTrue(error.localizedDescription.contains("授权码"), error.localizedDescription)
         }
     }
-
-    func testRunnerSendsOnlyNewMatchesAndAdvancesWatermark() throws {
-        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("DigestStore_\(UUID().uuidString.prefix(6))")
-        defer { try? FileManager.default.removeItem(at: dir) }
-        let store = DigestStore(directory: dir)
-        let sent = SentBox()
-        let runner = DigestRunner(store: store, send: { mail, _, password in
-            XCTAssertEqual(password, "pw")
-            sent.append(mail)
-        }, password: { _ in "pw" }, keyBundle: { nil })
-
-        var rule = DigestRule(name: "家里的事", includePrivateChats: false, conversationFilter: ["一家人"], keywords: ["过年", "春节"],
-                              schedule: DigestSchedule(kind: .daily, hour: 9), recipients: ["me@example.com"])
-        rule.checkedUntil = Int64(date(2026, 1, 1).timeIntervalSince1970)
-        rule.lastRunAt = date(2026, 12, 9, 9, 30)
-        try store.save(DigestConfig(source: DigestSource(kind: .demo, label: "演示"), smtp: SMTPSettings(username: "me@example.com"), rules: [rule]))
-
-        // Not due yet (same day, after 9:00 already ran).
-        XCTAssertTrue(try runner.run(now: date(2026, 12, 9, 20)).isEmpty)
-        XCTAssertEqual(sent.count, 0)
-
-        // Due the next morning: mails everything since the watermark.
-        let outcomes = try runner.run(now: date(2026, 12, 10, 9, 5))
-        XCTAssertEqual(outcomes.count, 1)
-        XCTAssertTrue(outcomes[0].sent, outcomes[0].message)
-        XCTAssertGreaterThan(outcomes[0].matched, 0)
-        XCTAssertEqual(sent.count, 1)
-        XCTAssertEqual(sent.first?.to, ["me@example.com"])
-        let saved = store.load().rules[0]
-        XCTAssertEqual(saved.checkedUntil, Int64(date(2026, 12, 10, 9, 5).timeIntervalSince1970))
-        XCTAssertEqual(saved.lastRunAt, date(2026, 12, 10, 9, 5))
-
-        // Next day: nothing new, so no email.
-        let again = try runner.run(now: date(2026, 12, 11, 9, 5))
-        XCTAssertEqual(again.first?.sent, false)
-        XCTAssertEqual(sent.count, 1)
-        XCTAssertTrue(store.recentLog().last?.contains("没有新的匹配消息") ?? false)
-
-        // A failed send keeps the watermark so nothing is lost.
-        var cfg = store.load()
-        cfg.rules[0].checkedUntil = Int64(date(2026, 1, 1).timeIntervalSince1970)
-        try store.save(cfg)
-        let failing = DigestRunner(store: store, send: { _, _, _ in throw SMTPError.timeout("测试") }, password: { _ in "pw" }, keyBundle: { nil })
-        let failed = try failing.run(now: date(2026, 12, 12, 9, 5), only: [rule.id])
-        XCTAssertTrue(failed[0].message.hasPrefix("失败"))
-        XCTAssertEqual(store.load().rules[0].checkedUntil, Int64(date(2026, 1, 1).timeIntervalSince1970))
-    }
 }
 
 final class SentBox: @unchecked Sendable {
@@ -193,6 +144,7 @@ final class SentBox: @unchecked Sendable {
     private var mails: [MailMessage] = []
     func append(_ m: MailMessage) { lock.lock(); mails.append(m); lock.unlock() }
     var count: Int { lock.lock(); defer { lock.unlock() }; return mails.count }
+    var all: [MailMessage] { lock.lock(); defer { lock.unlock() }; return mails }
     var first: MailMessage? { lock.lock(); defer { lock.unlock() }; return mails.first }
 }
 

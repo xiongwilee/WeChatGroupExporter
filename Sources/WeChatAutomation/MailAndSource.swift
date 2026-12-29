@@ -93,82 +93,6 @@ public struct DigestSchedule: Codable, Hashable, Sendable {
     public static let weekdayNames = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"]
 }
 
-/// A filter over chat messages plus where and when to send what it finds.
-public struct DigestRule: Codable, Identifiable, Hashable, Sendable {
-    public var id: UUID
-    public var name: String
-    public var enabled: Bool
-    public var includeGroups: Bool
-    public var includePrivateChats: Bool
-    /// Chat names to watch (a chat matches when its name contains any of them). Empty = every chat.
-    public var conversationFilter: [String]
-    /// Messages must contain at least one of these. Empty = no keyword condition.
-    public var keywords: [String]
-    /// Only messages from these people (matched against name, remark, nickname or wxid). Empty = anyone.
-    public var senders: [String]
-    /// Ignore messages I sent myself.
-    public var excludeSelf: Bool
-    public var schedule: DigestSchedule
-    public var recipients: [String]
-    public var createdAt: Date
-    public var lastRunAt: Date?
-    /// Messages up to this Unix time have already been checked.
-    public var checkedUntil: Int64?
-    public var lastResult: String?
-
-    public init(
-        id: UUID = UUID(),
-        name: String = "新规则",
-        enabled: Bool = true,
-        includeGroups: Bool = true,
-        includePrivateChats: Bool = true,
-        conversationFilter: [String] = [],
-        keywords: [String] = [],
-        senders: [String] = [],
-        excludeSelf: Bool = true,
-        schedule: DigestSchedule = DigestSchedule(),
-        recipients: [String] = [],
-        createdAt: Date = Date(),
-        lastRunAt: Date? = nil,
-        checkedUntil: Int64? = nil,
-        lastResult: String? = nil
-    ) {
-        self.id = id
-        self.name = name
-        self.enabled = enabled
-        self.includeGroups = includeGroups
-        self.includePrivateChats = includePrivateChats
-        self.conversationFilter = conversationFilter
-        self.keywords = keywords
-        self.senders = senders
-        self.excludeSelf = excludeSelf
-        self.schedule = schedule
-        self.recipients = recipients
-        self.createdAt = createdAt
-        self.lastRunAt = lastRunAt
-        self.checkedUntil = checkedUntil
-        self.lastResult = lastResult
-    }
-
-    public func isDue(now: Date, calendar: Calendar = .current) -> Bool {
-        enabled && schedule.isDue(lastRun: lastRunAt ?? createdAt, now: now, calendar: calendar)
-    }
-
-    /// A plain description of what the rule watches for.
-    public var conditionSummary: String {
-        var parts: [String] = []
-        switch (includeGroups, includePrivateChats) {
-        case (true, true): parts.append(conversationFilter.isEmpty ? "所有聊天" : "名称含「\(conversationFilter.joined(separator: "、"))」的聊天")
-        case (true, false): parts.append(conversationFilter.isEmpty ? "所有群聊" : "名称含「\(conversationFilter.joined(separator: "、"))」的群")
-        case (false, true): parts.append(conversationFilter.isEmpty ? "所有私聊" : "名称含「\(conversationFilter.joined(separator: "、"))」的私聊")
-        case (false, false): parts.append("（未选择聊天类型）")
-        }
-        if !senders.isEmpty { parts.append("「\(senders.joined(separator: "、"))」发的") }
-        parts.append(keywords.isEmpty ? "所有消息" : "含「\(keywords.joined(separator: "、"))」的消息")
-        return parts.joined(separator: "里")
-    }
-}
-
 /// Outgoing mail server. The password (an app-specific authorization code) lives in the Keychain.
 public struct SMTPSettings: Codable, Hashable, Sendable {
     public enum Security: String, Codable, CaseIterable, Sendable {
@@ -239,19 +163,5 @@ public struct DigestSource: Codable, Hashable, Sendable {
         self.kind = kind
         self.path = path
         self.label = label
-    }
-}
-
-public struct DigestConfig: Codable, Hashable, Sendable {
-    public var source: DigestSource?
-    public var smtp: SMTPSettings
-    public var rules: [DigestRule]
-    public var backgroundEnabled: Bool
-
-    public init(source: DigestSource? = nil, smtp: SMTPSettings = SMTPSettings(), rules: [DigestRule] = [], backgroundEnabled: Bool = false) {
-        self.source = source
-        self.smtp = smtp
-        self.rules = rules
-        self.backgroundEnabled = backgroundEnabled
     }
 }

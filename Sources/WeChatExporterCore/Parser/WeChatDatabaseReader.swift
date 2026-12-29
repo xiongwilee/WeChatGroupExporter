@@ -277,9 +277,73 @@ public final class WeChatDatabaseReader: @unchecked Sendable {
         endDate: Date? = nil,
         includeSystemMessages: Bool = true
     ) throws -> [ChatMessage] {
+        try loadMessages(for: group, startDate: startDate, endDate: endDate, includeSystemMessages: includeSystemMessages, afterLocalIDs: nil)
+    }
+
+    /// Messages stored after the given positions (`shard file name -> last local id`), in chronological order.
+    /// A shard without a position is read from its beginning. Unlike a time window this also finds messages
+    /// that arrive late with an older timestamp. Throws instead of returning a partial result.
+    public func loadMessages(for group: GroupChat, afterLocalIDs cursors: [String: Int64]) throws -> [ChatMessage] {
+        try loadMessages(for: group, startDate: nil, endDate: nil, includeSystemMessages: false, afterLocalIDs: cursors)
+    }
+
+    /// For each chat, the highest local id per shard, i.e. "everything up to now". Opens every shard once.
+    public func latestLocalIDs(forChats usernames: [String]) throws -> [String: [String: Int64]] {
+        let names = usernames.map { ($0, Self.tableNames(for: $0)) }
+        var result: [String: [String: Int64]] = [:]
+        for shardURL in messageShardURLs {
+            let db = try openReadOnly(shardURL)
+            defer { sqlite3_close(db) }
+            let shard = shardURL.lastPathComponent
+            let tables = Set(listTables(in: db))
+            for (username, candidates) in names {
+                guard let table = candidates.first(where: { tables.contains($0) }) else { continue }
+                var stmt: OpaquePointer?
+                defer { sqlite3_finalize(stmt) }
+                let ok = ["local_id", "mesLocalID", "rowid"].contains { column in
+                    sqlite3_finalize(stmt)
+                    stmt = nil
+                    return sqlite3_prepare_v2(db, "SELECT COALESCE(MAX(\(column)), 0) FROM \"\(table)\"", -1, &stmt, nil) == SQLITE_OK
+                }
+                guard ok, sqlite3_step(stmt) == SQLITE_ROW else {
+                    throw WeChatReaderError.sqliteOpenFailed(path: shard, message: String(cString: sqlite3_errmsg(db)))
+                }
+                result[username, default: [:]][shard] = sqlite3_column_int64(stmt, 0)
+            }
+        }
+        return result
+    }
+
+    static func tableNames(for username: String) -> [String] {
+        let md5 = md5Hex(username)
+        return ["Msg_\(md5)", "Chat_\(md5)", "Msg_\(md5.uppercased())", "Chat_\(md5.uppercased())"]
+    }
+
+    /// Settles which account this data belongs to, from the account folder name (`<wxid>_<4 hex>`) when it matches
+    /// a known contact. Needed to tell our own messages and mentions apart; nil when it cannot be determined.
+    @discardableResult
+    public func identifySelf(accountFolderName: String?) -> String? {
+        if let name = accountFolderName {
+            var candidates = [name]
+            if let cut = name.lastIndex(of: "_"), name.distance(from: cut, to: name.endIndex) == 5,
+               name[name.index(after: cut)...].allSatisfy(\.isHexDigit) {
+                candidates.insert(String(name[..<cut]), at: 0)
+            }
+            if let match = candidates.first(where: { contactsByWxid[$0] != nil }) { selfWxid = match }
+        }
+        return selfWxid
+    }
+
+    private func loadMessages(
+        for group: GroupChat,
+        startDate: Date?,
+        endDate: Date?,
+        includeSystemMessages: Bool,
+        afterLocalIDs: [String: Int64]?
+    ) throws -> [ChatMessage] {
         let md5 = Self.md5Hex(group.username)
         let candidateTableNames = ["Msg_\(md5)", "Chat_\(md5)", "Msg_\(md5.uppercased())", "Chat_\(md5.uppercased())"]
-        let memberLookup = Dictionary(uniqueKeysWithValues: group.members.map { ($0.wxid, $0) })
+        let memberLookup = Dictionary(group.members.map { ($0.wxid, $0) }, uniquingKeysWith: { first, _ in first })
 
         let startTs = startDate.map { Int64($0.timeIntervalSince1970) }
         let endTs = endDate.map { Int64($0.timeIntervalSince1970) }
@@ -310,7 +374,7 @@ public final class WeChatDatabaseReader: @unchecked Sendable {
             let shardName2Id = tables.contains("Name2Id") ? loadShardName2Id(in: db) : [:]
 
             if storageVersion == .v4 || columns.contains("message_content") {
-                let messages = queryMessagesV4(
+                let messages = try queryMessagesV4(
                     db: db,
                     table: tableName,
                     columns: columns,
@@ -320,13 +384,14 @@ public final class WeChatDatabaseReader: @unchecked Sendable {
                     memberLookup: memberLookup,
                     startTs: startTs,
                     endTs: endTs,
+                    afterLocalID: afterLocalIDs.map { $0[shardURL.lastPathComponent] ?? 0 },
                     includeSystemMessages: includeSystemMessages,
                     isoFormatter: isoFormatter,
                     localFormatter: localFormatter
                 )
                 allMessages.append(contentsOf: messages)
             } else {
-                let messages = queryMessagesV3(
+                let messages = try queryMessagesV3(
                     db: db,
                     table: tableName,
                     columns: columns,
@@ -335,6 +400,7 @@ public final class WeChatDatabaseReader: @unchecked Sendable {
                     memberLookup: memberLookup,
                     startTs: startTs,
                     endTs: endTs,
+                    afterLocalID: afterLocalIDs.map { $0[shardURL.lastPathComponent] ?? 0 },
                     includeSystemMessages: includeSystemMessages,
                     isoFormatter: isoFormatter,
                     localFormatter: localFormatter
@@ -567,10 +633,11 @@ public final class WeChatDatabaseReader: @unchecked Sendable {
         memberLookup: [String: GroupMember],
         startTs: Int64?,
         endTs: Int64?,
+        afterLocalID: Int64?,
         includeSystemMessages: Bool,
         isoFormatter: ISO8601DateFormatter,
         localFormatter: DateFormatter
-    ) -> [ChatMessage] {
+    ) throws -> [ChatMessage] {
         let localIdCol = columns.contains("local_id") ? "local_id" : "rowid"
         let serverIdCol = columns.contains("server_id") ? "server_id" : "0"
         let typeCol = columns.contains("local_type") ? "local_type" : (columns.contains("type") ? "type" : "1")
@@ -580,26 +647,34 @@ public final class WeChatDatabaseReader: @unchecked Sendable {
         let statusCol = columns.contains("status") ? "status" : "0"
         let contentCol = columns.contains("message_content") ? "message_content" : "''"
         let ctCol = columns.contains("WCDB_CT_message_content") ? "WCDB_CT_message_content" : "0"
+        let sourceCol = columns.contains("source") ? "source" : "NULL"
+        let sourceCtCol = columns.contains("WCDB_CT_source") ? "WCDB_CT_source" : "0"
 
         var clauses: [String] = []
         if let startTs { clauses.append("\(timeCol) >= \(startTs)") }
         if let endTs { clauses.append("\(timeCol) <= \(endTs)") }
+        if let afterLocalID { clauses.append("\(localIdCol) > \(afterLocalID)") }
         let whereSQL = clauses.isEmpty ? "" : "WHERE " + clauses.joined(separator: " AND ")
 
         let sql = """
         SELECT \(localIdCol), \(serverIdCol), \(typeCol), \(sortSeqCol), \(senderIdCol),
-               \(timeCol), \(statusCol), \(contentCol), \(ctCol)
+               \(timeCol), \(statusCol), \(contentCol), \(ctCol), \(sourceCol), \(sourceCtCol)
         FROM "\(table)"
         \(whereSQL)
         ORDER BY \(timeCol) ASC, \(sortSeqCol) ASC, \(localIdCol) ASC
         """
 
         var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            if afterLocalID != nil { throw WeChatReaderError.sqliteOpenFailed(path: shardName, message: String(cString: sqlite3_errmsg(db))) }
+            return []
+        }
         defer { sqlite3_finalize(stmt) }
 
         var results: [ChatMessage] = []
-        while sqlite3_step(stmt) == SQLITE_ROW {
+        var lastStep = sqlite3_step(stmt)
+        while lastStep == SQLITE_ROW {
+            defer { lastStep = sqlite3_step(stmt) }
             let localID = sqlite3_column_int64(stmt, 0)
             let serverID = sqlite3_column_int64(stmt, 1)
             let rawType = Int(sqlite3_column_int(stmt, 2))
@@ -616,10 +691,12 @@ public final class WeChatDatabaseReader: @unchecked Sendable {
             }
 
             let rawText = decodeWCDBContent(stmt: stmt, column: 7, compressionType: compressionType)
-            let (prefixWxid, bodyWithoutPrefix) = MessageContentParser.splitGroupSenderPrefix(rawText)
-
             // Resolve sender wxid: prefer content prefix, cross-verify with local shard Name2Id[real_sender_id]
             let mappedWxid = shardName2Id[realSenderID]
+            // Private chats and my own messages have no sender prefix; a first line like "TODO:" is part of the text.
+            let isMine = selfWxid != nil && mappedWxid == selfWxid
+            var (prefixWxid, bodyWithoutPrefix) = MessageContentParser.splitGroupSenderPrefix(rawText)
+            if prefixWxid != nil, group.isPrivateChat || (isMine && prefixWxid != selfWxid) { (prefixWxid, bodyWithoutPrefix) = (nil, rawText) }
             let resolvedWxid: String
             let isSelf: Bool
 
@@ -658,7 +735,7 @@ public final class WeChatDatabaseReader: @unchecked Sendable {
             let parsed = MessageContentParser.parse(type: baseType, rawContent: bodyWithoutPrefix)
             let date = Date(timeIntervalSince1970: TimeInterval(timestamp))
 
-            results.append(ChatMessage(
+            var message = ChatMessage(
                 localID: localID,
                 serverID: serverID,
                 sortSeq: sortSeq,
@@ -677,7 +754,12 @@ public final class WeChatDatabaseReader: @unchecked Sendable {
                 file: parsed.file,
                 rawXML: parsed.rawXML,
                 shardName: shardName
-            ))
+            )
+            message.mentionInfo = .parse(source: decodeWCDBContent(stmt: stmt, column: 9, compressionType: Int(sqlite3_column_int(stmt, 10))))
+            results.append(message)
+        }
+        if afterLocalID != nil, lastStep != SQLITE_DONE {
+            throw WeChatReaderError.sqliteOpenFailed(path: shardName, message: String(cString: sqlite3_errmsg(db)))
         }
         return results
     }
@@ -691,10 +773,11 @@ public final class WeChatDatabaseReader: @unchecked Sendable {
         memberLookup: [String: GroupMember],
         startTs: Int64?,
         endTs: Int64?,
+        afterLocalID: Int64?,
         includeSystemMessages: Bool,
         isoFormatter: ISO8601DateFormatter,
         localFormatter: DateFormatter
-    ) -> [ChatMessage] {
+    ) throws -> [ChatMessage] {
         let localIdCol = columns.contains("mesLocalID") ? "mesLocalID" : "rowid"
         let serverIdCol = columns.contains("mesSvrID") ? "mesSvrID" : "0"
         let timeCol = columns.contains("msgCreateTime") ? "msgCreateTime" : "0"
@@ -705,6 +788,7 @@ public final class WeChatDatabaseReader: @unchecked Sendable {
         var clauses: [String] = []
         if let startTs { clauses.append("\(timeCol) >= \(startTs)") }
         if let endTs { clauses.append("\(timeCol) <= \(endTs)") }
+        if let afterLocalID { clauses.append("\(localIdCol) > \(afterLocalID)") }
         let whereSQL = clauses.isEmpty ? "" : "WHERE " + clauses.joined(separator: " AND ")
 
         let sql = """
@@ -715,11 +799,16 @@ public final class WeChatDatabaseReader: @unchecked Sendable {
         """
 
         var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return [] }
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            if afterLocalID != nil { throw WeChatReaderError.sqliteOpenFailed(path: shardName, message: String(cString: sqlite3_errmsg(db))) }
+            return []
+        }
         defer { sqlite3_finalize(stmt) }
 
         var results: [ChatMessage] = []
-        while sqlite3_step(stmt) == SQLITE_ROW {
+        var lastStep = sqlite3_step(stmt)
+        while lastStep == SQLITE_ROW {
+            defer { lastStep = sqlite3_step(stmt) }
             let localID = sqlite3_column_int64(stmt, 0)
             let serverID = sqlite3_column_int64(stmt, 1)
             let timestamp = sqlite3_column_int64(stmt, 2)
@@ -731,8 +820,8 @@ public final class WeChatDatabaseReader: @unchecked Sendable {
                 continue
             }
 
-            let (prefixWxid, body) = MessageContentParser.splitGroupSenderPrefix(rawText)
             let isSelf = (mesDes == 0)
+            let (prefixWxid, body) = isSelf || group.isPrivateChat ? (nil, rawText) : MessageContentParser.splitGroupSenderPrefix(rawText)
             let wxid: String
             if msgType == 10000 || msgType == 10002 {
                 wxid = "system"
@@ -768,6 +857,9 @@ public final class WeChatDatabaseReader: @unchecked Sendable {
                 rawXML: parsed.rawXML,
                 shardName: shardName
             ))
+        }
+        if afterLocalID != nil, lastStep != SQLITE_DONE {
+            throw WeChatReaderError.sqliteOpenFailed(path: shardName, message: String(cString: sqlite3_errmsg(db)))
         }
         return results
     }

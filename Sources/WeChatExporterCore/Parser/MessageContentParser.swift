@@ -18,14 +18,10 @@ public enum MessageContentParser {
             return (nil, raw)
         }
         let prefix = String(raw[..<range.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
-        // WeChat usernames do not contain whitespace, XML tags, or newlines, and are typically 3..64 chars
+        // WeChat usernames are plain ASCII ids. Anything else before ":\n" was typed by the person ("通知:\n明天开会").
         let isValidWxid = !prefix.isEmpty
             && prefix.count <= 64
-            && !prefix.contains(" ")
-            && !prefix.contains("<")
-            && !prefix.contains(">")
-            && !prefix.contains("\n")
-            && !prefix.contains("http")
+            && prefix.unicodeScalars.allSatisfy { $0.isASCII && ($0.properties.isAlphabetic || $0.properties.numericType != nil || "_-@.".unicodeScalars.contains($0)) }
         if isValidWxid {
             let body = String(raw[range.upperBound...])
             return (prefix, body)
@@ -78,12 +74,15 @@ public enum MessageContentParser {
                 rawXML: looksLikeXML ? rawContent : nil
             )
 
-        case 42:
+        case 42, 66:
             let nick = extractAttribute("nickname", in: rawContent) ?? "未知联系人"
+            // Work contacts carry their company, personal ones may carry a WeChat ID.
+            let extra = [extractAttribute("openimdesc", in: rawContent), extractAttribute("alias", in: rawContent).map { $0.isEmpty ? "" : "微信号 \($0)" }]
+                .compactMap { $0 }.map(unescapeXML).filter { !$0.isEmpty }.joined(separator: "，")
             return ParsedMessagePayload(
                 messageTypeLabel: "名片",
                 subType: nil,
-                displayText: "[名片] \(unescapeXML(nick))",
+                displayText: "[名片] \(unescapeXML(nick))\(extra.isEmpty ? "" : "（\(extra)）")",
                 quoted: nil,
                 link: nil,
                 file: nil,
@@ -133,6 +132,18 @@ public enum MessageContentParser {
 
         case 49:
             return parseAppMessage(rawContent)
+
+        case 50:
+            let note = unescapeXML(stripTags(extractTag("msg", in: rawContent) ?? "")).trimmingCharacters(in: .whitespacesAndNewlines)
+            return ParsedMessagePayload(
+                messageTypeLabel: "通话",
+                subType: nil,
+                displayText: note.isEmpty ? "[通话]" : "[通话] \(note)",
+                quoted: nil,
+                link: nil,
+                file: nil,
+                rawXML: looksLikeXML ? rawContent : nil
+            )
 
         case 10000, 10002:
             return parseSystemMessage(type: type, rawContent: rawContent)
@@ -191,15 +202,15 @@ public enum MessageContentParser {
             return ParsedMessagePayload(
                 messageTypeLabel: "引用回复",
                 subType: 57,
-                displayText: title.isEmpty ? rawXML : title,
+                displayText: title.isEmpty ? "[引用回复]" : title,
                 quoted: quoted,
                 link: nil,
                 file: nil,
                 rawXML: rawXML
             )
 
-        case 5:
-            // Shared Link / Article
+        case 3, 4, 5:
+            // Shared link or article, also music (3) and web video (4)
             let link = LinkAttachment(
                 title: title.isEmpty ? "链接分享" : title,
                 description: des.isEmpty ? nil : des,
@@ -209,7 +220,7 @@ public enum MessageContentParser {
             let text = url.isEmpty ? "[链接] \(link.title)" : "[链接] \(link.title) (\(url))"
             return ParsedMessagePayload(
                 messageTypeLabel: "链接",
-                subType: 5,
+                subType: subType,
                 displayText: text,
                 quoted: nil,
                 link: link,
@@ -240,7 +251,10 @@ public enum MessageContentParser {
 
         case 19:
             // Merged Forwarded Chat History
-            let summary = des.isEmpty ? "" : "\n\(des)"
+            // The description only previews the first few lines; the record itself has all of them.
+            let lines = forwardedLines(in: appBlock)
+            let details = lines.isEmpty ? des : lines.joined(separator: "\n")
+            let summary = details.isEmpty ? "" : "\n\(details)"
             return ParsedMessagePayload(
                 messageTypeLabel: "合并转发",
                 subType: 19,
@@ -264,11 +278,43 @@ public enum MessageContentParser {
                 rawXML: rawXML
             )
 
+        case 51, 63:
+            // Channels video or live. The title only says that this version cannot show it.
+            let feed = extractTag(subType == 51 ? "finderFeed" : "finderLive", in: appBlock) ?? ""
+            let author = unescapeXML(extractTag("nickname", in: feed) ?? "")
+            let about = unescapeXML(extractTag("desc", in: feed) ?? "")
+            let label = subType == 51 ? "视频号" : "视频号直播"
+            let details = [author, about].filter { !$0.isEmpty }.joined(separator: "：")
+            return ParsedMessagePayload(
+                messageTypeLabel: label,
+                subType: subType,
+                displayText: details.isEmpty ? "[\(label)]" : "[\(label)] \(details)",
+                quoted: nil,
+                link: nil,
+                file: nil,
+                rawXML: rawXML
+            )
+
+        case 87:
+            let notice = unescapeXML(extractTag("textannouncement", in: appBlock) ?? "")
+            return ParsedMessagePayload(
+                messageTypeLabel: "群公告",
+                subType: subType,
+                displayText: "[群公告] \(notice.isEmpty ? (des.isEmpty ? title : des) : notice)",
+                quoted: nil,
+                link: nil,
+                file: nil,
+                rawXML: rawXML
+            )
+
         case 2000:
+            let fee = unescapeXML(extractTag("feedesc", in: appBlock) ?? "")
+            let amount = des.contains(fee.filter { $0.isNumber || $0 == "." }) ? "" : fee
+            let memo = unescapeXML(extractTag("pay_memo", in: appBlock) ?? "")
             return ParsedMessagePayload(
                 messageTypeLabel: "转账",
                 subType: 2000,
-                displayText: "[微信转账] \(des.isEmpty ? title : des)",
+                displayText: "[微信转账] \([amount, des.isEmpty ? title : des, memo].filter { !$0.isEmpty }.joined(separator: " "))",
                 quoted: nil,
                 link: nil,
                 file: nil,
@@ -287,7 +333,8 @@ public enum MessageContentParser {
             )
 
         default:
-            let text = !title.isEmpty ? "[应用消息] \(title)" : (!des.isEmpty ? "[应用消息] \(des)" : "[应用消息]")
+            let parts = title == des ? [title] : [title, des]
+            let text = (["[应用消息]"] + parts.filter { !$0.isEmpty }).joined(separator: " ")
             return ParsedMessagePayload(
                 messageTypeLabel: "应用消息",
                 subType: subType,
@@ -298,6 +345,47 @@ public enum MessageContentParser {
                 rawXML: rawXML
             )
         }
+    }
+
+    /// Every message of a merged forward as "name：content".
+    private static func forwardedLines(in appBlock: String) -> [String] {
+        guard var record = extractTag("recorditem", in: appBlock) else { return [] }
+        if !record.contains("<dataitem") { record = unescapeXML(record) }
+        return record.components(separatedBy: "<dataitem").dropFirst().compactMap { item in
+            func value(_ tag: String) -> String { unescapeXML(extractTag(tag, in: item) ?? "").trimmingCharacters(in: .whitespacesAndNewlines) }
+            let title = value("datatitle"), text = value("datadesc")
+            let body: String
+            switch extractAttribute("datatype", in: item) ?? "" {
+            case "1": body = text
+            case "2": body = "[图片]"
+            case "3": body = "[语音]"
+            case "4", "15": body = "[视频] \(title)"
+            case "5":
+                let url = [value("link"), value("streamweburl")].first { $0.hasPrefix("http") } ?? ""
+                body = "[链接] \(title.isEmpty ? text : title) \(url)"
+            case "6": body = "[位置] \([value("poiname"), value("label")].filter { !$0.isEmpty }.joined(separator: " - "))"
+            case "8": body = "[文件] \(title)"
+            case "17": body = "[聊天记录] \(title)"
+            default: body = title.isEmpty ? text : title
+            }
+            let content = body.trimmingCharacters(in: .whitespacesAndNewlines)
+            let name = value("sourcename")
+            guard !content.isEmpty else { return nil }
+            return name.isEmpty ? content : "\(name)：\(content)"
+        }
+    }
+
+    /// Fills in the names that a system message keeps apart from its text ("$username$ 邀请 $names$ 加入了群聊").
+    private static func fillTemplate(_ template: String, from xml: String) -> String {
+        var result = template
+        for link in xml.components(separatedBy: "<link ").dropFirst() {
+            guard let name = extractAttribute("name", in: " " + link), result.contains("$\(name)$") else { continue }
+            let block = link.components(separatedBy: "</link>")[0]
+            let names = block.components(separatedBy: "<member>").dropFirst().compactMap { extractTag("nickname", in: $0) }.filter { !$0.isEmpty }
+            let value = names.isEmpty ? (extractTag("plain", in: block) ?? extractTag("title", in: block) ?? "") : names.joined(separator: extractTag("separator", in: block) ?? "、")
+            if !value.isEmpty { result = result.replacingOccurrences(of: "$\(name)$", with: value) }
+        }
+        return result
     }
 
     // MARK: - System Messages (10000 / 10002)
@@ -319,7 +407,7 @@ public enum MessageContentParser {
             return ParsedMessagePayload(
                 messageTypeLabel: "系统消息",
                 subType: type,
-                displayText: unescapeXML(stripTags(template)),
+                displayText: unescapeXML(stripTags(fillTemplate(template, from: rawContent))),
                 quoted: nil,
                 link: nil,
                 file: nil,
@@ -341,27 +429,32 @@ public enum MessageContentParser {
     // MARK: - Resilient Lightweight XML Helpers
 
     public static func extractTag(_ tag: String, in text: String) -> String? {
-        let openStart = "<\(tag)"
         let closeTag = "</\(tag)>"
-        guard let startMatch = text.range(of: openStart) else { return nil }
-        guard let openEnd = text[startMatch.upperBound...].firstIndex(of: ">") else { return nil }
-        let contentStart = text.index(after: openEnd)
-        guard let closeRange = text[contentStart...].range(of: closeTag) else { return nil }
-        var inner = String(text[contentStart..<closeRange.lowerBound])
-        if inner.hasPrefix("<![CDATA[") && inner.hasSuffix("]]>") {
-            inner = String(inner.dropFirst(9).dropLast(3))
+        var from = text.startIndex
+        while let start = text.range(of: "<\(tag)", range: from..<text.endIndex) {
+            from = start.upperBound
+            // "<des" must not find "<description>".
+            guard from < text.endIndex, text[from] == ">" || text[from] == "/" || text[from].isWhitespace else { continue }
+            guard let openEnd = text[from...].firstIndex(of: ">") else { return nil }
+            if text[text.index(before: openEnd)] == "/" { return "" }
+            let contentStart = text.index(after: openEnd)
+            guard let close = text.range(of: closeTag, range: contentStart..<text.endIndex) else { return nil }
+            let inner = String(text[contentStart..<close.lowerBound])
+            let trimmed = inner.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.hasPrefix("<![CDATA["), trimmed.hasSuffix("]]>") { return String(trimmed.dropFirst(9).dropLast(3)) }
+            return inner
         }
-        return inner
+        return nil
     }
 
     public static func extractAttribute(_ attr: String, in text: String) -> String? {
-        let patterns = ["\(attr)=\"", "\(attr)='"]
-        for pattern in patterns {
-            guard let start = text.range(of: pattern) else { continue }
-            let quoteChar = pattern.last!
-            let valueStart = start.upperBound
-            if let end = text[valueStart...].firstIndex(of: quoteChar) {
-                return String(text[valueStart..<end])
+        for quote in ["\"", "'"] {
+            var from = text.startIndex
+            while let start = text.range(of: "\(attr)=\(quote)", range: from..<text.endIndex) {
+                from = start.upperBound
+                // "length" must not find "hdlength".
+                guard start.lowerBound == text.startIndex || text[text.index(before: start.lowerBound)].isWhitespace else { continue }
+                if let end = text[from...].firstIndex(of: Character(quote)) { return String(text[from..<end]) }
             }
         }
         return nil
@@ -387,15 +480,18 @@ public enum MessageContentParser {
         if s.hasPrefix("<![CDATA[") && s.hasSuffix("]]>") {
             s = String(s.dropFirst(9).dropLast(3))
         }
-        return s
+        s = s
             .replacingOccurrences(of: "&lt;", with: "<")
             .replacingOccurrences(of: "&gt;", with: ">")
             .replacingOccurrences(of: "&quot;", with: "\"")
             .replacingOccurrences(of: "&apos;", with: "'")
-            .replacingOccurrences(of: "&#x20;", with: " ")
-            .replacingOccurrences(of: "&#x0A;", with: "\n")
-            .replacingOccurrences(of: "&#x0a;", with: "\n")
-            .replacingOccurrences(of: "&amp;", with: "&")
+        // Numeric references such as "&#x0A;" or "&#128077;".
+        while let r = s.range(of: "&#(x[0-9A-Fa-f]{1,6}|[0-9]{1,7});", options: .regularExpression) {
+            let digits = s[r].dropFirst(2).dropLast()
+            let code = digits.hasPrefix("x") ? UInt32(digits.dropFirst(), radix: 16) : UInt32(digits)
+            s.replaceSubrange(r, with: code.flatMap(Unicode.Scalar.init).map { String(Character($0)) } ?? "")
+        }
+        return s.replacingOccurrences(of: "&amp;", with: "&")
     }
 
     public static func formatBytes(_ bytes: Int64) -> String {
