@@ -54,7 +54,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return .terminateCancel
     }
 
-    func applicationWillTerminate(_ notification: Notification) { AppState.shared.automation.shutDown() }
+    func applicationWillTerminate(_ notification: Notification) {
+        AppState.shared.automation.shutDown()
+        AppState.shared.removeWorkingCopies()
+    }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
         NSApp.setActivationPolicy(.regular)
@@ -111,6 +114,10 @@ struct WeChatGroupExporterApp: App {
                     appState.showSetupSheet = true
                 }
                 .keyboardShortcut("o", modifiers: [.command])
+
+                Button("刷新聊天数据") { appState.refreshNow() }
+                    .keyboardShortcut("r", modifiers: [.command])
+                    .disabled(!appState.hasLoadedData || appState.isRefreshing || appState.isBusy || appState.section != .chats)
 
                 Button("导出所选群聊") {
                     appState.exportSelectedGroups()

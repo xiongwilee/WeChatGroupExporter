@@ -52,6 +52,13 @@ struct SettingsView: View {
             } footer: {
                 Text("解密密钥存在这台 Mac 的钥匙串里。自动化运行时会在本机保留一份解密副本，退出 App 时删除。").foregroundStyle(.secondary).multilineTextAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading)
             }
+            Section {
+                LabeledContent("完全磁盘访问权限") {
+                    Button("打开系统设置") { state.openFullDiskAccessSettings() }
+                }
+            } footer: {
+                Text("用来读取这台 Mac 上的微信数据，聊天和自动化都需要。").foregroundStyle(.secondary).multilineTextAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading)
+            }
         }
         .formStyle(.grouped)
     }
@@ -85,13 +92,10 @@ struct SettingsView: View {
                     Text("在菜单栏持续运行")
                     Text("登录后自动启动；按 ⌘Q 只关闭窗口。要停下来，在菜单栏里选「完全退出」。").font(.caption).foregroundStyle(.secondary)
                 }
-                LabeledContent("完全磁盘访问权限") {
-                    Button("打开系统设置") { state.openFullDiskAccessSettings() }
-                }
             } header: {
                 Text("后台运行")
             } footer: {
-                Text("不开启时，只有 App 打开着自动化才会运行。Mac 睡眠时错过的消息会在醒来后补上，最多补 24 小时。").foregroundStyle(.secondary).multilineTextAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading)
+                Text("只影响自动化，需要至少有一条启用的规则。不开启时，只有 App 打开着自动化才会运行。Mac 睡眠时错过的消息会在醒来后补上，最多补 24 小时。").foregroundStyle(.secondary).multilineTextAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading)
             }
             Section {
                 Picker("发送记录保留", selection: $automation.config.keepsRecordsForDays) {

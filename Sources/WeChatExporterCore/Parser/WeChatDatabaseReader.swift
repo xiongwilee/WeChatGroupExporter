@@ -27,6 +27,13 @@ public final class WeChatDatabaseReader: @unchecked Sendable {
     public private(set) var groupMembersByChatroom: [String: [GroupMember]] = [:]
     public private(set) var groupOwnersByChatroom: [String: String] = [:]
     public private(set) var selfWxid: String?
+    /// Only for working copies made by this app, never for a folder the person chose. Everything that still reads
+    /// from this reader keeps it alive, so the files stay until the last one is done.
+    public var deletesFolderWhenReleased = false
+
+    deinit {
+        if deletesFolderWhenReleased { try? FileManager.default.removeItem(at: rootURL) }
+    }
 
     private let contactDBURL: URL?
     private let sessionDBURL: URL?

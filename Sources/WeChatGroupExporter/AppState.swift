@@ -90,6 +90,15 @@ final class AppState {
     var lastLoadedSource: DigestSource?
     var lastLoadedKeyBundle: WeChatKeyBundle?
 
+    // Refreshing
+    /// WeChat's messages up to this moment are shown. Nil for folders that do not follow WeChat.
+    private(set) var dataAsOf: Date?
+    /// Changes whenever other data is shown.
+    private(set) var dataVersion = UUID()
+    private(set) var isRefreshing = false
+    @ObservationIgnored private var refreshTask: Task<String?, Never>?
+    @ObservationIgnored private var snapshotter: ChatSnapshotter?
+
     init() {
         self.environment = KeyExtractionService.inspectLocalEnvironment()
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
@@ -281,23 +290,123 @@ final class AppState {
         enableDateFilter = false
         isSwitchingGroup = false
 
-        guard let groupID, let group = groups.first(where: { $0.id == groupID }), let reader else {
+        loadActiveMessages()
+    }
+
+    private func loadActiveMessages() {
+        guard let groupID = activeGroupID, let group = groups.first(where: { $0.id == groupID }), let reader else {
             activeMessages = []
             return
         }
         let currentReader = reader
+        let version = dataVersion
         Task {
             do {
                 let msgs = try await Task.detached(priority: .userInitiated) {
                     try currentReader.loadMessages(for: group, includeSystemMessages: true)
                 }.value
-                if self.activeGroupID == groupID {
+                // A refresh in the meantime has already put newer messages here.
+                if self.activeGroupID == groupID, self.dataVersion == version {
                     self.activeMessages = msgs
                 }
             } catch {
                 self.errorMessage = "读取群消息失败：\(error.localizedDescription)"
             }
         }
+    }
+
+    // MARK: - Refresh
+
+    /// Shows what WeChat has received since, keeping the open chat, the filters and everything ticked.
+    /// Returns what went wrong, if anything; the data shown before then stays.
+    @discardableResult
+    func refreshData(ifOlderThan age: TimeInterval = 0) async -> String? {
+        if let refreshTask { return await refreshTask.value }
+        guard let reader, let source = lastLoadedSource, !isBusy else { return nil }
+        // Folders that do not follow WeChat are only read again when asked for.
+        if age > 0 {
+            guard let dataAsOf, Date().timeIntervalSince(dataAsOf) > age else { return nil }
+        }
+        isRefreshing = true
+        let task = Task { () -> String? in
+            do {
+                try await self.loadNewerData(replacing: reader, source: source)
+                return nil
+            } catch DatabaseMirror.MirrorError.unstable {
+                return "微信正在写入数据，这次没能更新，请稍后再刷新"
+            } catch {
+                return "刷新失败，仍显示之前的数据：\(error.localizedDescription)"
+            }
+        }
+        refreshTask = task
+        let problem = await task.value
+        refreshTask = nil
+        isRefreshing = false
+        return problem
+    }
+
+    /// For buttons and menus: problems are shown in the main window.
+    func refreshNow() {
+        guard hasLoadedData, !isRefreshing, !isBusy else { return }
+        errorMessage = nil
+        Task { if let problem = await refreshData() { errorMessage = problem } }
+    }
+
+    private func loadNewerData(replacing old: WeChatDatabaseReader, source: DigestSource) async throws {
+        let version = dataVersion
+        let started = Date()
+        let newReader: WeChatDatabaseReader
+        var unreadable: [String] = []
+        if source.kind == .account, let path = source.path, let bundle = lastLoadedKeyBundle {
+            let current = snapshotter ?? ChatSnapshotter(sourceURL: URL(fileURLWithPath: path), keyBundle: bundle, mirrorURL: Self.newWorkspaceURL("Mirror"))
+            snapshotter = current
+            let snapshot = try await current.snapshot(at: Self.newWorkspaceURL("Workspace"))
+            newReader = snapshot.reader
+            unreadable = snapshot.unreadable
+        } else {
+            let folder = old.rootURL
+            newReader = try await Task.detached(priority: .userInitiated) { try WeChatDatabaseReader(decryptedDirectoryURL: folder) }.value
+        }
+
+        let mine = old.selfWxid
+        let openID = activeGroupID
+        let (newGroups, messages) = try await Task.detached(priority: .userInitiated) {
+            newReader.identifySelf(accountFolderName: mine)
+            let groups = try newReader.loadGroupChats()
+            let open = try groups.first { $0.id == openID }.map { try newReader.loadMessages(for: $0, includeSystemMessages: true) }
+            return (groups, open)
+        }.value
+        // Other data was opened in the meantime.
+        guard dataVersion == version else { return }
+
+        // A selection that is exactly the search result keeps following the search.
+        let followsFilter = isMessageFilterActive && activeGroupSelectedMessageIDs == Set(filteredActiveMessages.map(\.id))
+        let existing = Set(newGroups.map(\.id))
+        reader = newReader
+        groups = newGroups
+        selectedGroupIDs.formIntersection(existing)
+        dataVersion = UUID()
+        if source.kind == .account { dataAsOf = started }
+        if let id = activeGroupID, !existing.contains(id) { activeGroupID = nil }
+        if activeGroupID == openID {
+            activeMessages = messages ?? []
+            if followsFilter { syncSelectionWithFilterChange() }
+        } else {
+            loadActiveMessages()
+        }
+        if unreadable.contains(where: { $0.lowercased().contains("message_") }) {
+            errorMessage = "有 \(unreadable.count) 个数据库用现有密钥打不开，可能缺少最新消息，请点「切换」重新连接"
+        }
+    }
+
+    private static func newWorkspaceURL(_ kind: String) -> URL {
+        FileManager.default.temporaryDirectory.appendingPathComponent("WeChatGroupExporter_\(kind)_\(UUID().uuidString.prefix(8))", isDirectory: true)
+    }
+
+    /// Deletes the decrypted working copies on the way out.
+    func removeWorkingCopies() {
+        if let reader, reader.deletesFolderWhenReleased { try? FileManager.default.removeItem(at: reader.rootURL) }
+        if let snapshotter { try? FileManager.default.removeItem(at: snapshotter.mirrorURL) }
     }
 
     func preparePrivateDebugKeyCapture(account: WeChatAccountDirectory?, openInTerminal: Bool) {
@@ -340,8 +449,8 @@ final class AppState {
         statusMessage = "正在校验密钥并解密微信数据库（含 WAL 增量帧合并）..."
         decryptLogs = []
 
-        let workspaceURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("WeChatGroupExporter_Workspace_\(UUID().uuidString.prefix(8))", isDirectory: true)
+        let workspaceURL = Self.newWorkspaceURL("Workspace")
+        let started = Date()
 
         Task {
             do {
@@ -376,6 +485,8 @@ final class AppState {
                     label: "\(sourceLabel)（已解密 \(report.decryptedCount) 库）",
                     accountFolder: sourceStorageURL.lastPathComponent == "db_storage" ? sourceStorageURL.deletingLastPathComponent().lastPathComponent : nil
                 )
+                self.reader?.deletesFolderWhenReleased = true
+                self.dataAsOf = started
                 self.lastLoadedSource = DigestSource(kind: .account, path: sourceStorageURL.path, label: sourceLabel)
                 self.lastLoadedKeyBundle = bundle
                 self.showSetupSheet = false
@@ -454,6 +565,9 @@ final class AppState {
         }.value
 
         self.reader = newReader
+        self.snapshotter = nil
+        self.dataAsOf = nil
+        self.dataVersion = UUID()
         self.activeStorageVersion = newReader.storageVersion
         self.activeSourceLabel = label
         self.groups = loadedGroups

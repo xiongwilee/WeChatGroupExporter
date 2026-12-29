@@ -56,6 +56,14 @@ struct ContentView: View {
 
     // MARK: - Left Sidebar (Group List with Multi-Select)
 
+    private var dataStatus: String {
+        let count = "\(state.groups.count) 个群聊"
+        if state.isRefreshing { return "\(count) · 正在更新…" }
+        guard let date = state.dataAsOf else { return "\(count) · 不随微信更新" }
+        let time = date.formatted(date: Calendar.current.isDateInToday(date) ? .omitted : .abbreviated, time: .shortened)
+        return "\(count) · 截至 \(time)"
+    }
+
     private var sidebarView: some View {
         VStack(spacing: 0) {
             // Active Source Banner
@@ -67,12 +75,25 @@ struct ContentView: View {
                         .font(.caption.weight(.semibold))
                         .lineLimit(1)
                     if state.hasLoadedData {
-                        Text("\(state.groups.count) 个群聊 · \(state.activeStorageVersion.rawValue)")
-                            .font(.caption2)
+                        Text(dataStatus)
+                            .font(.caption2.monospacedDigit())
                             .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .help("微信 \(state.activeStorageVersion.rawValue)")
                     }
                 }
                 Spacer()
+                if state.hasLoadedData {
+                    Button {
+                        state.refreshNow()
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                    .controlSize(.mini)
+                    .disabled(state.isRefreshing || state.isBusy)
+                    .help(state.dataAsOf == nil ? "重新读取这个目录（⌘R）" : "读取微信里的最新消息（⌘R）")
+                    .accessibilityLabel("刷新聊天数据")
+                }
                 Button(state.hasLoadedData ? "切换" : "连接") {
                     state.showSetupSheet = true
                 }
@@ -137,7 +158,7 @@ struct ContentView: View {
             } else {
                 List(state.filteredGroups, selection: Binding(
                     get: { state.activeGroupID },
-                    set: { state.selectActiveGroup($0) }
+                    set: { if $0 != state.activeGroupID { state.selectActiveGroup($0) } }
                 )) { group in
                     GroupSidebarRow(
                         group: group,

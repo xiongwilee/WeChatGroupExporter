@@ -384,10 +384,11 @@ struct RuleEditor: View {
     }
 
     private func runPreview() {
-        guard let reader = state.currentReader else { return }
         let rule = rule
         previewing = true
         Task {
+            if let problem = await state.refreshData(ifOlderThan: 60) { automation.message = (problem, true) }
+            guard let reader = state.currentReader else { return previewing = false }
             let result = await Task.detached { Result { try AutomationEngine.preview(rule: rule, reader: reader, days: 7) } }.value
             previewing = false
             switch result {
@@ -412,6 +413,7 @@ private struct ChatPicker: View {
     @Environment(\.dismiss) private var dismiss
     @State private var search = ""
     @State private var privateChats: [GroupChat] = []
+    @State private var refreshProblem: String?
 
     private var visible: [GroupChat] {
         let all = state.groups + (allowPrivate ? privateChats : [])
@@ -424,6 +426,11 @@ private struct ChatPicker: View {
             HStack {
                 Text("选择聊天").font(.headline)
                 Spacer()
+                if state.isRefreshing {
+                    Text("正在更新列表…").font(.caption).foregroundStyle(.secondary)
+                } else if let refreshProblem {
+                    Text("列表可能不是最新").font(.caption).foregroundStyle(.orange).help(refreshProblem)
+                }
                 Text("已选 \(selection.count) 个").font(.caption).foregroundStyle(.secondary)
             }
             .padding(14)
@@ -456,9 +463,11 @@ private struct ChatPicker: View {
             .padding(12)
         }
         .frame(width: 440, height: 520)
-        .task {
+        .task { refreshProblem = await state.refreshData(ifOlderThan: 60) }
+        .task(id: state.dataVersion) {
             guard allowPrivate, let reader = state.currentReader else { return }
-            privateChats = await Task.detached { (try? reader.loadPrivateChats()) ?? [] }.value
+            let chats = await Task.detached { (try? reader.loadPrivateChats()) ?? [] }.value
+            if !Task.isCancelled { privateChats = chats }
         }
     }
 }

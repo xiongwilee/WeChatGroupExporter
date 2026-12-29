@@ -110,6 +110,35 @@ final class DatabaseMirrorTests: XCTestCase {
         XCTAssertEqual(names(mirror), ["one", "two"])
     }
 
+    func testSnapshotsAreIndependentAndCleanedUp() async throws {
+        try edit("CREATE TABLE t (id INTEGER PRIMARY KEY, name TEXT); INSERT INTO t VALUES (1, 'one');")
+        try checkpoint()
+        let snapshotter = ChatSnapshotter(sourceURL: source, keyBundle: WeChatKeyBundle(passphrase: "mirror-test"), mirrorURL: base.appendingPathComponent("live"))
+        let first = base.appendingPathComponent("first"), second = base.appendingPathComponent("second")
+        var old: WeChatDatabaseReader? = try await snapshotter.snapshot(at: first).reader
+        let before = try Data(contentsOf: first.appendingPathComponent("message/message_0.db"))
+
+        try edit("INSERT INTO t VALUES (2, 'two');")
+        try checkpoint()
+        let new = try await snapshotter.snapshot(at: second)
+        XCTAssertEqual(new.unreadable, [])
+        XCTAssertNotEqual(try Data(contentsOf: second.appendingPathComponent("message/message_0.db")), before)
+        // Whoever still reads the older one sees no change.
+        XCTAssertEqual(try Data(contentsOf: first.appendingPathComponent("message/message_0.db")), before)
+
+        XCTAssertNotNil(old)
+        old = nil
+        XCTAssertFalse(FileManager.default.fileExists(atPath: first.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: second.path))
+
+        // A folder the person chose is never deleted.
+        var chosen: WeChatDatabaseReader? = try WeChatDatabaseReader(decryptedDirectoryURL: second)
+        XCTAssertNotNil(chosen)
+        chosen = nil
+        XCTAssertTrue(FileManager.default.fileExists(atPath: second.path))
+        withExtendedLifetime(new) {}
+    }
+
     func testMentionInfoComesFromMetadataOnly() {
         XCTAssertEqual(MentionInfo.parse(source: ""), .unknown)
         XCTAssertEqual(MentionInfo.parse(source: "<msgsource><silence>0</silence></msgsource>"), .mentioned([]))
