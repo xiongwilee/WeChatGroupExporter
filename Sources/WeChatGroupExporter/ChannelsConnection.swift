@@ -10,12 +10,13 @@ import WeChatExporterCore
 @Observable
 final class ChannelsConnection {
     enum Step: Int, CaseIterable {
-        case certificate, wechat, network, page
+        case certificate, quit, helper, network, page
         var title: String {
             switch self {
             case .certificate: "确认本机证书"
-            case .wechat: "关闭微信并启动助手"
-            case .network: "连接网络并重新打开微信"
+            case .quit: "退出微信"
+            case .helper: "启动视频号助手"
+            case .network: "重新打开微信"
             case .page: "打开视频号"
             }
         }
@@ -28,6 +29,10 @@ final class ChannelsConnection {
     }
 
     private(set) var phase = Phase.off
+    /// What is going on within the current step, and since when the step runs.
+    private(set) var activity = ""
+    private(set) var stepStarted = Date()
+    private(set) var canForceQuit = false
     private(set) var helper: ChannelsHelper?
     private(set) var hasCertificate = false
     @ObservationIgnored private var process: Process?
@@ -54,7 +59,11 @@ final class ChannelsConnection {
         task = Task {
             var step = Step.certificate
             do {
-                try await run { step = $0; phase = .working($0) }
+                try await run {
+                    step = $0
+                    (activity, stepStarted, canForceQuit) = ("", Date(), false)
+                    phase = .working($0)
+                }
                 phase = .on
                 done()
             } catch {
@@ -109,23 +118,31 @@ final class ChannelsConnection {
             return process.terminationStatus == 0
         }.value
         guard made, let certificate = ChannelsCertificate(pem: Self.certificateFile) else { throw ChatVideoError.setupFailed("没能生成本机证书") }
-        if !certificate.isTrusted { try await Task.detached { try certificate.trust() }.value }
+        if !certificate.isTrusted {
+            report("请在系统弹窗里输入密码，或使用触控 ID。")
+            try await Task.detached { try certificate.trust() }.value
+        }
         hasCertificate = true
         try Task.checkCancellation()
 
-        enter(.wechat)
+        enter(.quit)
         guard let wechat = NSWorkspace.shared.urlForApplication(withBundleIdentifier: Self.wechatID) else { throw ChatVideoError.setupFailed("这台 Mac 上没有安装微信") }
         // WeChat keeps pages it opened before, so it has to start after us.
         try await quitWeChat()
+
+        enter(.helper)
+        report("正在清理旧的视频号页面缓存…")
         let (pac, upstream) = SystemProxy.current()
         let port = try await startHelper(otherwise: pac, upstream: upstream)
 
         enter(.network)
+        report("正在设置网络，系统可能会要求输入密码…")
         let saved = try SystemProxy().prepare(url: "http://127.0.0.1:\(port)/proxy.pac")
         // Written first: if the app dies in between, the next launch puts it back.
         UserDefaults.standard.set(try JSONEncoder().encode(saved), forKey: Self.restoreKey)
         try await Task.detached { try SystemProxy().apply(saved) }.value
         try Task.checkCancellation()
+        report("正在打开微信…")
         _ = try await NSWorkspace.shared.openApplication(at: wechat, configuration: NSWorkspace.OpenConfiguration())
         closedWeChat = false
     }
@@ -140,39 +157,60 @@ final class ChannelsConnection {
     private func waitForPage() async throws {
         guard let helper else { throw ChatVideoError.helperMissing }
         var pressed: Date?
-        for _ in 0..<200 {
-            try await Task.sleep(for: .seconds(1.5))
+        let start = Date()
+        var looked = Date.distantPast
+        report(WeChatReplySender.hasPermission ? "等待微信就绪。要求登录时请先登录，之后会自动点开视频号。" : "请登录微信，然后点左侧的「视频号」。")
+        while Date().timeIntervalSince(start) < 300 {
+            try await Task.sleep(for: .seconds(0.5))
             guard process?.isRunning == true else { throw ChatVideoError.setupFailed("视频号助手意外退出") }
             do { return try await helper.checkConnection() } catch ChatVideoError.helperNotConnected {}
             // Give an opened page time to load before trying again.
-            if pressed.map({ Date().timeIntervalSince($0) > 20 }) ?? true, ChannelsPage.open() { pressed = Date() }
+            guard Date().timeIntervalSince(looked) > 1.5, pressed.map({ Date().timeIntervalSince($0) > 20 }) ?? true else { continue }
+            if pressed != nil { report("视频号还没有连上，请在微信里随便播放一个视频。") }
+            looked = Date()
+            if ChannelsPage.open() {
+                if pressed == nil { report("已点开视频号，正在等页面加载…") }
+                pressed = Date()
+            } else if pressed == nil, Date().timeIntervalSince(start) > 20 {
+                report("没有自动点开视频号。请确认微信已登录，然后点左侧的「视频号」。")
+            }
         }
         throw ChatVideoError.setupFailed("微信的视频号一直没有连上")
     }
 
     private func quitWeChat() async throws {
-        // Its page processes can outlive the app and keep the page cache in use.
-        func running() async -> Bool {
-            await Task.detached {
-                let process = Process()
-                process.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
-                process.arguments = ["-x", "WeChat|WeChatAppEx.*"]
-                process.standardOutput = FileHandle.nullDevice
-                guard (try? process.run()) != nil else { return true }
-                process.waitUntilExit()
-                return process.terminationStatus == 0
-            }.value
-        }
-        guard await running() else { return }
+        guard await WeChatProcess.state() != .gone else { return }
         closedWeChat = true
-        NSRunningApplication.runningApplications(withBundleIdentifier: Self.wechatID).forEach { $0.terminate() }
-        var left = 40
-        while left > 0, await running() {
-            left -= 1
-            try await Task.sleep(for: .seconds(0.5))
+        report("正在请微信退出…")
+        WeChatProcess.quit()
+        let start = Date()
+        var askedPages = false
+        while true {
+            let state = await WeChatProcess.state(), waited = Date().timeIntervalSince(start)
+            if state == .gone { break }
+            if state == .pagesLeft, !askedPages {
+                askedPages = true
+                canForceQuit = false
+                report("微信已退出，正在结束它的后台网页…")
+                await WeChatProcess.endLeftoverPages()
+            } else if state == .running, waited > 6, !canForceQuit {
+                canForceQuit = true
+                report("微信还没有退出，请看看它是不是在等你确认。")
+            }
+            if waited > 90 { throw ChatVideoError.setupFailed("微信没有完全退出，请手动退出微信后再试") }
+            try await Task.sleep(for: .seconds(0.2))
         }
-        if left == 0 { throw ChatVideoError.setupFailed("微信没有完全退出，请手动退出微信后再试") }
+        canForceQuit = false
     }
+
+    /// Only on the person's click: text not sent yet may be lost.
+    func forceQuitWeChat() {
+        canForceQuit = false
+        report("正在强制退出微信…")
+        WeChatProcess.quit(force: true)
+    }
+
+    private func report(_ text: String) { activity = text }
 
     private func startHelper(otherwise: String, upstream: String?) async throws -> Int {
         let process = Process(), input = Pipe(), output = Pipe()
@@ -302,7 +340,21 @@ struct ChannelsConnectSheet: View {
                     icon(step).frame(width: 18)
                     VStack(alignment: .leading, spacing: 3) {
                         Text(step.title)
-                        if let note = note(step) { Text(note.text).font(.callout).foregroundStyle(note.isError ? .red : .secondary) }
+                        if case .failed(step, let reason) = connection.phase { Text(reason).font(.callout).foregroundStyle(.red) }
+                        if case .working(step) = connection.phase {
+                            if !connection.activity.isEmpty { Text(connection.activity).font(.callout).foregroundStyle(.secondary) }
+                            if step == .quit, connection.canForceQuit {
+                                Button("强制退出微信") { connection.forceQuitWeChat() }.controlSize(.small).help("没有发出的文字可能会丢失")
+                            }
+                        }
+                    }
+                    Spacer(minLength: 0)
+                    if case .working(step) = connection.phase {
+                        // Shows that it is still going on.
+                        TimelineView(.periodic(from: connection.stepStarted, by: 1)) { time in
+                            let seconds = Int(time.date.timeIntervalSince(connection.stepStarted))
+                            if seconds >= 2 { Text("\(seconds) 秒").font(.callout.monospacedDigit()).foregroundStyle(.tertiary) }
+                        }
                     }
                 }
             }
@@ -322,14 +374,5 @@ struct ChannelsConnectSheet: View {
         let (now, failed) = current
         let name = step.rawValue < now ? "checkmark.circle.fill" : step.rawValue > now ? "circle" : failed ? "xmark.circle.fill" : "arrow.right.circle.fill"
         return Image(systemName: name).foregroundStyle(step.rawValue < now ? Color.green : step.rawValue > now ? .secondary : failed ? .red : .accentColor)
-    }
-
-    private func note(_ step: ChannelsConnection.Step) -> (text: String, isError: Bool)? {
-        switch connection.phase {
-        case .failed(step, let reason): (reason, true)
-        case .working(step) where step == .certificate: ("如果系统弹出确认，请输入密码或用触控 ID。", false)
-        case .working(step) where step == .page: (canPress ? "微信要求登录时请先登录，之后会自动打开视频号。没有自动打开的话，请在微信左侧点「视频号」。" : "请登录微信，然后点左侧的「视频号」。", false)
-        default: nil
-        }
     }
 }

@@ -27,6 +27,11 @@ go mod vendor
 # The proxy library does not check the server's certificate for web sockets.
 chmod u+w vendor/github.com/ltaoo/echo/websocket.go
 sed -i '' 's/InsecureSkipVerify: true/InsecureSkipVerify: false/' vendor/github.com/ltaoo/echo/websocket.go
+# WeCom may have page processes of the same name; only the personal WeChat's use this cache.
+CACHE_CHECK=vendor/wx_channel/pkg/scraper/wxchannels/liteapp_darwin.go
+chmod u+w "$CACHE_CHECK"
+sed -i '' 's#"pgrep", "-x", "WeChat|WeChatAppEx.\*"#"pgrep", "-f", `WeChat\\.app/Contents/MacOS/WeChat( |$)|(WeChat\\.app/Contents/|com\\.tencent\\.xinWeChat/).*WeChatAppEx`#' "$CACHE_CHECK"
+/usr/bin/grep -q '"pgrep", "-f"' "$CACHE_CHECK" || { echo "Error: WeChat process check not adjusted" >&2; exit 1; }
 if /usr/bin/grep -rq "InsecureSkipVerify: true" vendor/github.com/ltaoo/echo; then echo "Error: certificate checks are off" >&2; exit 1; fi
 
 if [[ "${1:-}" == "--test" ]]; then go test -mod=vendor -tags embed_inject .; fi
