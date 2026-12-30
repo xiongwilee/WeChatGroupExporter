@@ -5,6 +5,7 @@ import WeChatExporterCore
 struct ContentView: View {
     @Bindable var state: AppState
     @State private var showMembersPopover = false
+    @State private var showsNewestMessage = true
 
     var body: some View {
         NavigationSplitView {
@@ -51,6 +52,9 @@ struct ContentView: View {
         }
         .sheet(isPresented: $state.showAnnualReportSheet) {
             AnnualReportSheet(state: state)
+        }
+        .sheet(isPresented: Bindable(state.videoDownloads).showsHelperGuide) {
+            ChannelsHelperGuide(downloads: state.videoDownloads)
         }
     }
 
@@ -475,6 +479,16 @@ struct ContentView: View {
 
                 Spacer()
 
+                let videos = state.downloadableMessages
+                Button {
+                    state.downloadVideos(videos)
+                } label: {
+                    Label(videos.isEmpty ? "下载视频" : "下载视频 (\(videos.count))", systemImage: "arrow.down.circle")
+                }
+                .controlSize(.small)
+                .disabled(videos.isEmpty)
+                .help("把勾选的（没有勾选时是当前显示的）聊天视频和视频号视频存到「\(state.outputDirectory.lastPathComponent)/视频」")
+
                 Button {
                     state.automateCurrentFilter()
                 } label: {
@@ -512,15 +526,42 @@ struct ContentView: View {
     // MARK: - Message Preview Stream
 
     private var messagePreviewList: some View {
-        List(state.filteredActiveMessages) { msg in
+        let messages = state.filteredActiveMessages
+        return ScrollViewReader { proxy in
+            messageList(messages)
+                .onAppear { scrollToNewest(proxy) }
+                .onChange(of: state.openedChat) { scrollToNewest(proxy) }
+                // Follow new messages and search results, but leave someone reading older ones alone.
+                .onChange(of: messages.last?.id) { if showsNewestMessage || state.isMessageFilterActive { scrollToNewest(proxy) } }
+        }
+    }
+
+    private func scrollToNewest(_ proxy: ScrollViewProxy) {
+        Task {
+            // Rows get their real heights only once they are shown, so the end moves after the first jump.
+            for delay in [0, 60, 200] {
+                try? await Task.sleep(for: .milliseconds(delay))
+                guard let last = state.filteredActiveMessages.last else { return }
+                proxy.scrollTo(last.id, anchor: .bottom)
+            }
+        }
+    }
+
+    private func messageList(_ messages: [ChatMessage]) -> some View {
+        List(messages) { msg in
             MessageBubbleRow(
                 message: msg,
                 isChecked: state.isMessageChecked(msg.id),
-                onToggleCheck: { state.toggleMessageSelection(msg.id) }
+                onToggleCheck: { state.toggleMessageSelection(msg.id) },
+                videoStatus: state.videoDownloads.statuses[msg.id],
+                onDownloadVideo: { state.downloadVideos([msg]) },
+                onReveal: { state.revealInFinder($0.path) }
             )
             .listRowSeparator(.hidden)
             .listRowBackground(Color.clear)
             .padding(.vertical, 3)
+            .onAppear { if msg.id == messages.last?.id { showsNewestMessage = true } }
+            .onDisappear { if msg.id == messages.last?.id { showsNewestMessage = false } }
         }
         .listStyle(.plain)
         .background(Color(nsColor: .textBackgroundColor).opacity(0.5))
@@ -545,6 +586,8 @@ struct ContentView: View {
                 .padding(.vertical, 7)
                 .background(.green.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))
             }
+
+            VideoDownloadsBar(downloads: state.videoDownloads) { state.revealInFinder($0.path) }
 
             if let error = state.errorMessage {
                 HStack {
@@ -682,6 +725,9 @@ struct MessageBubbleRow: View {
     let message: ChatMessage
     let isChecked: Bool
     let onToggleCheck: () -> Void
+    let videoStatus: VideoDownloads.Status?
+    let onDownloadVideo: () -> Void
+    let onReveal: (URL) -> Void
 
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
@@ -772,6 +818,10 @@ struct MessageBubbleRow: View {
                                 Label(link.title, systemImage: "link")
                                     .font(.caption)
                             }
+                        }
+
+                        if ChatVideo.isPossible(message) {
+                            VideoDownloadControl(status: videoStatus, onDownload: onDownloadVideo, onReveal: onReveal)
                         }
                     }
                     .padding(.horizontal, 12)

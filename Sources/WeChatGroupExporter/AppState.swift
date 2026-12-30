@@ -26,6 +26,7 @@ final class AppState {
 
     var section: AppSection = .chats
     let automation = AutomationController()
+    let videoDownloads = VideoDownloads()
 
     // Environment & Source
     var environment: LocalWeChatEnvironment
@@ -44,6 +45,8 @@ final class AppState {
     var selectedMessageIDsByGroup: [String: Set<String>] = [:]
     var activeGroupID: String?
     var activeMessages: [ChatMessage] = []
+    /// Changes when a chat has been opened, which shows its newest message.
+    private(set) var openedChat = UUID()
     private var isSwitchingGroup: Bool = false
 
     // Filtering & Sorting
@@ -254,6 +257,35 @@ final class AppState {
         section = .automation
     }
 
+    /// Videos among the ticked messages, or among all shown ones when nothing is ticked.
+    var downloadableMessages: [ChatMessage] {
+        let ticked = activeGroupSelectedMessageIDs
+        return filteredActiveMessages.filter { ticked?.contains($0.id) != false && ChatVideo.isPossible($0) }
+    }
+
+    func downloadVideos(_ messages: [ChatMessage]) {
+        guard let group = activeGroup else { return }
+        let name = VideoFile.clean(group.displayName)
+        let folder = outputDirectory.appendingPathComponent("视频", isDirectory: true)
+            .appendingPathComponent(name.isEmpty ? "聊天" : name, isDirectory: true)
+        // Made anew each time, so videos opened in WeChat since are found.
+        let finder = wechatAccountFolder.map { LocalVideoFinder(accountFolder: $0, keyBundle: lastLoadedKeyBundle) }
+        videoDownloads.add(messages.compactMap { message in
+            ChatVideo(message).map { VideoDownloads.Job(message: message, video: $0, folder: folder, finder: finder) }
+        })
+    }
+
+    /// The WeChat folder of the account being shown, which is where its videos are.
+    private var wechatAccountFolder: URL? {
+        guard activeStorageVersion == .v4, let source = lastLoadedSource else { return nil }
+        if source.kind == .account, let path = source.path {
+            let url = URL(fileURLWithPath: path)
+            return url.lastPathComponent == "db_storage" ? url.deletingLastPathComponent() : url
+        }
+        guard source.kind == .decryptedDirectory, let mine = reader?.selfWxid else { return nil }
+        return environment.accounts.first { $0.version == .v4 && ($0.accountHash == mine || $0.accountHash.hasPrefix(mine + "_")) }?.rootURL
+    }
+
     func refreshLocalEnvironment() {
         environment = KeyExtractionService.inspectLocalEnvironment()
     }
@@ -308,6 +340,7 @@ final class AppState {
                 // A refresh in the meantime has already put newer messages here.
                 if self.activeGroupID == groupID, self.dataVersion == version {
                     self.activeMessages = msgs
+                    self.openedChat = UUID()
                 }
             } catch {
                 self.errorMessage = "读取群消息失败：\(error.localizedDescription)"
@@ -565,6 +598,7 @@ final class AppState {
         }.value
 
         self.reader = newReader
+        self.videoDownloads.reset()
         self.snapshotter = nil
         self.dataAsOf = nil
         self.dataVersion = UUID()

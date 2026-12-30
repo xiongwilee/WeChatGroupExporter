@@ -337,6 +337,8 @@ public struct ChatMessage: Identifiable, Hashable, Codable, Sendable {
     public let shardName: String
     /// What WeChat itself recorded about who was mentioned. Not part of exports.
     public var mentionInfo: MentionInfo = .unknown
+    /// The name WeChat stored this message's video under. Not part of exports.
+    public var mediaName: String?
 
     private enum CodingKeys: String, CodingKey {
         case localID, serverID, sortSeq, timestamp, isoTime, localTime, groupID, groupName, sender, messageType

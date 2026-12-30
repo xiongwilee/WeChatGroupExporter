@@ -656,6 +656,7 @@ public final class WeChatDatabaseReader: @unchecked Sendable {
         let ctCol = columns.contains("WCDB_CT_message_content") ? "WCDB_CT_message_content" : "0"
         let sourceCol = columns.contains("source") ? "source" : "NULL"
         let sourceCtCol = columns.contains("WCDB_CT_source") ? "WCDB_CT_source" : "0"
+        let packedCol = columns.contains("packed_info_data") ? "packed_info_data" : "NULL"
 
         var clauses: [String] = []
         if let startTs { clauses.append("\(timeCol) >= \(startTs)") }
@@ -665,7 +666,7 @@ public final class WeChatDatabaseReader: @unchecked Sendable {
 
         let sql = """
         SELECT \(localIdCol), \(serverIdCol), \(typeCol), \(sortSeqCol), \(senderIdCol),
-               \(timeCol), \(statusCol), \(contentCol), \(ctCol), \(sourceCol), \(sourceCtCol)
+               \(timeCol), \(statusCol), \(contentCol), \(ctCol), \(sourceCol), \(sourceCtCol), \(packedCol)
         FROM "\(table)"
         \(whereSQL)
         ORDER BY \(timeCol) ASC, \(sortSeqCol) ASC, \(localIdCol) ASC
@@ -763,6 +764,7 @@ public final class WeChatDatabaseReader: @unchecked Sendable {
                 shardName: shardName
             )
             message.mentionInfo = .parse(source: decodeWCDBContent(stmt: stmt, column: 9, compressionType: Int(sqlite3_column_int(stmt, 10))))
+            if baseType == 43 || baseType == 62 { message.mediaName = columnBlob(stmt, 11).flatMap(Self.mediaName) }
             results.append(message)
         }
         if afterLocalID != nil, lastStep != SQLITE_DONE {
@@ -921,6 +923,14 @@ public final class WeChatDatabaseReader: @unchecked Sendable {
             }
         }
         return columnText(stmt, column)
+    }
+
+    /// The 32 hex digits WeChat keeps in a message's packed info: the name of its media file.
+    static func mediaName(inPackedInfo data: Data) -> String? {
+        for run in data.split(whereSeparator: { !Character(UnicodeScalar($0)).isHexDigit }) where run.count == 32 {
+            return String(decoding: run, as: UTF8.self).lowercased()
+        }
+        return nil
     }
 
     // MARK: - SQLite Introspection Helpers
