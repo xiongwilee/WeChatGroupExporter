@@ -39,6 +39,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Another copy is already at work.
         if Self.startsInBackground, !running { exit(0) }
         AppUpdater.shared.start()
+        ChannelsConnection.restoreNetwork()
         guard Self.startsInBackground else { return }
         for window in NSApp.windows where window.canBecomeMain { window.close() }
     }
@@ -56,6 +57,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         AppState.shared.automation.shutDown()
+        AppState.shared.videoDownloads.channels.disconnect()
         AppState.shared.removeWorkingCopies()
     }
 

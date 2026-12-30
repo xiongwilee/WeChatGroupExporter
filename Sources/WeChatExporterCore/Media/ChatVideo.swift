@@ -95,6 +95,7 @@ public enum ChatVideoError: LocalizedError, Equatable {
     case helperMissing
     case helperNotConnected
     case helperFailed(String)
+    case setupFailed(String)
     case noVideoInCard
     case downloadFailed(String)
     case notAVideo
@@ -106,6 +107,7 @@ public enum ChatVideoError: LocalizedError, Equatable {
         case .helperMissing: return "还没有连接视频号"
         case .helperNotConnected: return "还没有连接视频号，请在电脑微信里打开视频号播放一个视频"
         case .helperFailed(let reason): return "视频号没有返回这个视频：\(reason)"
+        case .setupFailed(let reason): return reason
         case .noVideoInCard: return "这条视频号内容是图片，没有视频"
         case .downloadFailed(let reason): return "下载失败：\(reason)"
         case .notAVideo: return "拿到的文件不是可播放的视频"

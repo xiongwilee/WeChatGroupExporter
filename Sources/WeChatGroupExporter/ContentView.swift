@@ -54,7 +54,7 @@ struct ContentView: View {
             AnnualReportSheet(state: state)
         }
         .sheet(isPresented: Bindable(state.videoDownloads).showsHelperGuide) {
-            ChannelsHelperGuide(downloads: state.videoDownloads)
+            ChannelsConnectSheet(downloads: state.videoDownloads)
         }
     }
 

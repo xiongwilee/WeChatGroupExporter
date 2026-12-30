@@ -115,10 +115,35 @@ struct SettingsView: View {
             } header: {
                 Text("发回微信")
             } footer: {
-                Text("只用于把回答发回提问的群。建议在专用的 Mac 上用专用账号，自动操作微信有账号受限的风险。").foregroundStyle(.secondary).multilineTextAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading)
+                Text("用于把回答发回提问的群，以及下载视频号视频时自动打开视频号。建议在专用的 Mac 上用专用账号，自动操作微信有账号受限的风险。").foregroundStyle(.secondary).multilineTextAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading)
             }
+            ChannelsCertificateSection(connection: state.videoDownloads.channels)
         }
         .formStyle(.grouped)
+    }
+}
+
+private struct ChannelsCertificateSection: View {
+    let connection: ChannelsConnection
+    @State private var problem: String?
+
+    var body: some View {
+        if connection.hasCertificate {
+            Section {
+                LabeledContent("本机证书") {
+                    Button("移除…") {
+                        Task {
+                            do { try await connection.removeCertificate(); problem = nil } catch { problem = error.localizedDescription }
+                        }
+                    }
+                }
+                if let problem { Text(problem).foregroundStyle(.red) }
+            } header: {
+                Text("视频号下载")
+            } footer: {
+                Text("只对视频号的两个域名有效，密钥只在这台 Mac 上。移除后，下次下载视频号视频时会重新请你确认。").foregroundStyle(.secondary).multilineTextAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
     }
 }
 

@@ -242,6 +242,35 @@ final class ChatVideoTests: XCTestCase {
         problem = await failure(profile("{\"code\":0,\"data\":{\"data\":{\"object\":{\"objectDesc\":{\"media\":[{\"url\":\"https://evil.example/a\",\"decodeKey\":\"1\"}]}}}}}"))
         XCTAssertEqual(problem, .helperFailed("没有视频地址"))
     }
+
+    func testChannelsVideoWithoutHelperAsksToConnect() async {
+        let card = ChannelsCard(xml: "<msg><finderFeed><objectId>1</objectId><objectNonceId>2</objectNonceId></finderFeed></msg>")!
+        do {
+            _ = try await ChannelsDownloader(helper: nil).download(card) { _ in }
+            XCTFail("must not succeed")
+        } catch { XCTAssertEqual(error as? ChatVideoError, .helperMissing) }
+    }
+
+    func testOtherTrafficKeepsItsProxy() {
+        XCTAssertEqual(SystemProxy.existing([:]).pac, "DIRECT")
+        XCTAssertNil(SystemProxy.existing([:]).upstream)
+        let web = SystemProxy.existing(["HTTPSEnable": 1, "HTTPSProxy": "127.0.0.1", "HTTPSPort": 7890])
+        XCTAssertEqual(web.pac, "PROXY 127.0.0.1:7890; DIRECT")
+        XCTAssertEqual(web.upstream, "http://127.0.0.1:7890")
+        XCTAssertEqual(SystemProxy.existing(["SOCKSEnable": 1, "SOCKSProxy": "127.0.0.1", "SOCKSPort": 1080]).upstream, "socks5://127.0.0.1:1080")
+        // Goes into a script, so nothing but a plain host is accepted.
+        XCTAssertEqual(SystemProxy.existing(["HTTPSEnable": 1, "HTTPSProxy": "a\"; alert(1)", "HTTPSPort": 1]).pac, "DIRECT")
+        XCTAssertEqual(SystemProxy.existing(["HTTPSEnable": 0, "HTTPSProxy": "127.0.0.1", "HTTPSPort": 7890]).pac, "DIRECT")
+    }
+
+    func testReadsAutomaticProxySetting() {
+        XCTAssertEqual(SystemProxy.parse("URL: (null)\nEnabled: No\n", service: "Wi-Fi"), .init(service: "Wi-Fi", url: "", enabled: false))
+        XCTAssertEqual(SystemProxy.parse("URL: http://a.b/p.pac\nEnabled: Yes\n", service: "Wi-Fi"), .init(service: "Wi-Fi", url: "http://a.b/p.pac", enabled: true))
+    }
+
+    func testServiceNamesCannotLeaveTheirQuotes() {
+        XCTAssertEqual(SystemProxy.script([["-x", "Bob's \"Net\""]]), #"'/usr/sbin/networksetup' '-x' 'Bob'\\''s \"Net\"'"#)
+    }
 }
 
 private final class StubProtocol: URLProtocol, @unchecked Sendable {

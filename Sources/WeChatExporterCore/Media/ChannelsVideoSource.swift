@@ -1,15 +1,15 @@
 import Foundation
 
-/// Asks the locally running wx_channels_download, which is connected to WeChat's Channels page, for a video's
-/// current address and key. This app installs no proxy or certificate of its own.
+/// Asks the running Channels helper (see ChannelsHelper/main.go), which WeChat's Channels page is connected to,
+/// for a video's current address and key.
 public struct ChannelsHelper: Sendable {
-    public static let homepage = URL(string: "https://github.com/ltaoo/wx_channels_download")!
     let baseURL: URL
     private let session: URLSession
 
-    public init(baseURL: URL = URL(string: "http://127.0.0.1:2022")!) {
-        self.baseURL = baseURL
+    public init(port: Int, token: String) {
+        baseURL = URL(string: "http://127.0.0.1:\(port)")!
         let configuration = URLSessionConfiguration.ephemeral
+        configuration.httpAdditionalHeaders = ["Authorization": "Bearer \(token)"]
         configuration.timeoutIntervalForRequest = 20
         session = URLSession(configuration: configuration)
     }
@@ -135,14 +135,15 @@ public enum VideoFile {
 }
 
 public struct ChannelsDownloader: Sendable {
-    let helper: ChannelsHelper
+    let helper: ChannelsHelper?
     let fetch: @Sendable (URL, @escaping @Sendable (Double) -> Void) async throws -> URL
 
-    public init(helper: ChannelsHelper = ChannelsHelper()) {
+    /// Without a helper only cards that carry a usable address work.
+    public init(helper: ChannelsHelper?) {
         self.init(helper: helper) { try await FileFetch.run($0, progress: $1) }
     }
 
-    init(helper: ChannelsHelper, fetch: @escaping @Sendable (URL, @escaping @Sendable (Double) -> Void) async throws -> URL) {
+    init(helper: ChannelsHelper?, fetch: @escaping @Sendable (URL, @escaping @Sendable (Double) -> Void) async throws -> URL) {
         self.helper = helper
         self.fetch = fetch
     }
@@ -153,6 +154,7 @@ public struct ChannelsDownloader: Sendable {
         if let media = card.media, media.key != nil || card.objectID.isEmpty || card.nonceID.isEmpty {
             do { return try await download(media, progress: progress) } catch is CancellationError { throw CancellationError() } catch {}
         }
+        guard let helper else { throw ChatVideoError.helperMissing }
         return try await download(try await helper.media(for: card), progress: progress)
     }
 

@@ -21,6 +21,8 @@ final class VideoDownloads {
         let finder: LocalVideoFinder?
     }
 
+    let channels = ChannelsConnection()
+    @ObservationIgnored private var idle: Task<Void, Never>?
     private(set) var statuses: [String: Status] = [:]
     /// Shows how to connect Channels. Its videos wait in `stalled` meanwhile.
     var showsHelperGuide = false
@@ -49,6 +51,7 @@ final class VideoDownloads {
         }
         guard !isRunning, !queue.isEmpty else { return }
         isRunning = true
+        idle?.cancel()
         worker = Task { await work() }
     }
 
@@ -61,6 +64,7 @@ final class VideoDownloads {
     /// Other data is shown now.
     func reset() {
         cancel()
+        channels.cancel()
         statuses = [:]
         stalled = []
         showsHelperGuide = false
@@ -88,6 +92,7 @@ final class VideoDownloads {
                 statuses[id] = .failed(error.localizedDescription)
                 failed += 1
                 if (error as? ChatVideoError)?.needsHelper == true {
+                    channels.lost()
                     stalled.append(job)
                     showsHelperGuide = true
                 }
@@ -96,14 +101,19 @@ final class VideoDownloads {
         }
         isRunning = false
         // Added while the last one was being cancelled.
-        if !queue.isEmpty { add([]) }
+        if !queue.isEmpty { return add([]) }
+        // Stay connected a little for the next video: connecting restarts WeChat.
+        idle = Task {
+            try? await Task.sleep(for: .seconds(300))
+            if !Task.isCancelled, channels.phase == .on { channels.disconnect() }
+        }
     }
 
     private func save(_ job: Job) async throws -> URL {
         let name = VideoFile.name(for: job.message, video: job.video), folder = job.folder
         if case .channels(let card) = job.video {
             let id = job.message.id
-            let file = try await ChannelsDownloader().download(card) { part in
+            let file = try await ChannelsDownloader(helper: channels.helper).download(card) { part in
                 Task { @MainActor in
                     if case .running = self.statuses[id] { self.statuses[id] = .running(part) }
                 }
@@ -174,6 +184,9 @@ struct VideoDownloadsBar: View {
                 if downloads.isRunning { ProgressView().controlSize(.small) } else { Image(systemName: "film").foregroundStyle(.green) }
                 Text(summary).font(.callout).lineLimit(1)
                 if !downloads.stalled.isEmpty, !downloads.isRunning { Button("连接视频号…") { downloads.showsHelperGuide = true } }
+                if downloads.channels.phase == .on, !downloads.isRunning {
+                    Button("断开视频号") { downloads.channels.disconnect() }.help("恢复网络设置。5 分钟不用会自动断开")
+                }
                 Spacer()
                 if downloads.isRunning { Button("停止") { downloads.cancel() } }
                 if let url = downloads.lastSaved { Button("在 Finder 中显示") { onReveal(url) } }
@@ -190,64 +203,5 @@ struct VideoDownloadsBar: View {
         if downloads.waitingCount > 0 { parts.append("还有 \(downloads.waitingCount) 个") }
         if downloads.failed > 0 { parts.append("\(downloads.failed) 个没有成功，原因见对应消息") }
         return parts.joined(separator: "，")
-    }
-}
-
-/// Walks through connecting Channels and carries on by itself once that worked.
-/// A sheet, because long text inside the main window makes the split view outgrow it.
-struct ChannelsHelperGuide: View {
-    let downloads: VideoDownloads
-    @State private var problem: ChatVideoError? = .helperMissing
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text("连接视频号").font(.title3.bold())
-                Text("微信只在自己的视频号页面里给出视频地址，要靠开源工具 wx_channels_download 取得。连上后会自动继续下载 \(downloads.stalled.count) 个视频。")
-                    .foregroundStyle(.secondary)
-            }
-            step(1, done: problem != .helperMissing, title: "启动下载器") {
-                Text("下载 macOS 版（Apple 芯片选 darwin_arm64）并解压。第一次要在终端里用 sudo ./wx_video_download 运行，之后双击即可。")
-                Link("打开下载页", destination: ChannelsHelper.homepage.appendingPathComponent("releases"))
-            }
-            step(2, done: problem == nil, title: "在电脑微信里打开视频号，播放任意一个视频") {
-                Text("微信 4.2 起如果一直连不上，需要改一项微信设置。")
-                Link("查看方法", destination: ChannelsHelper.homepage.appendingPathComponent("blob/main/docs/faq/button_inject_failed.md"))
-            }
-            Text("下载器会在这台 Mac 上安装证书，并在运行时设置系统代理；用完请退出它。聊天里的普通视频不需要这一步。")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            HStack {
-                ProgressView().controlSize(.small)
-                Text(problem == .helperNotConnected ? "下载器已启动，等待微信连接…" : "正在等待下载器启动…").foregroundStyle(.secondary)
-                Spacer()
-                Button("以后再说") { downloads.showsHelperGuide = false }.keyboardShortcut(.cancelAction)
-            }
-        }
-        .fixedSize(horizontal: false, vertical: true)
-        .padding(20)
-        .frame(width: 480)
-        .task {
-            while !Task.isCancelled {
-                do {
-                    try await ChannelsHelper().checkConnection()
-                    problem = nil
-                    if !downloads.isRunning { return downloads.resumeStalled() }
-                } catch {
-                    if let known = error as? ChatVideoError { problem = known }
-                }
-                try? await Task.sleep(for: .seconds(2))
-            }
-        }
-    }
-
-    private func step(_ number: Int, done: Bool, title: String, @ViewBuilder content: () -> some View) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 10) {
-            Image(systemName: done ? "checkmark.circle.fill" : "\(number).circle").foregroundStyle(done ? .green : .primary)
-            VStack(alignment: .leading, spacing: 4) {
-                Text(title).fontWeight(.medium)
-                VStack(alignment: .leading, spacing: 4, content: content).font(.callout)
-            }
-        }
     }
 }

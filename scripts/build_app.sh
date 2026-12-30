@@ -8,8 +8,8 @@ SWIFT_TARGET="WeChatGroupExporter"
 EXEC_NAME="WeChatExportHelper"
 DISPLAY_NAME="微信聊天助手"
 # Raise both for every release: people see VERSION, the updater compares BUILD_NUMBER.
-VERSION="1.3.1"
-BUILD_NUMBER="9"
+VERSION="1.4.0"
+BUILD_NUMBER="10"
 # Where installed copies look for updates, and the public half of the key that signs them.
 # The private half is in the login keychain (Sparkle account "wechat-export-helper").
 UPDATE_FEED_URL="https://wechat-export-helper.pages.dev/appcast.xml"
@@ -56,6 +56,12 @@ for ZSTD_LIB in \
     break
   fi
 done
+
+echo "      Embedding the Channels helper"
+"$PROJECT_DIR/scripts/build_channels_helper.sh" --test
+mkdir -p "$APP_BUNDLE/Contents/Helpers"
+cp "$PROJECT_DIR/.build/channels-helper/ChannelsHelper" "$APP_BUNDLE/Contents/Helpers/"
+cp "$PROJECT_DIR/.build/channels-helper/LICENSE-wx_channels_download.txt" "$APP_BUNDLE/Contents/Resources/"
 
 echo "      Embedding Sparkle.framework (updates)"
 SPARKLE="$PROJECT_DIR/.build/artifacts/sparkle/Sparkle/Sparkle.xcframework/macos-arm64_x86_64/Sparkle.framework"
@@ -124,7 +130,7 @@ NOTARY_PROFILE="${NOTARY_PROFILE:-WeChatExportHelper}"
 if [[ -n "$SIGN_IDENTITY" ]]; then
   echo "[3/5] Signing with \"$SIGN_IDENTITY\" (hardened runtime, secure timestamp)..."
   # Sign nested code first, then the app itself.
-  for LIB in "$APP_BUNDLE"/Contents/Frameworks/*.dylib "$SPARKLE/Versions/B/Autoupdate" "$SPARKLE/Versions/B/Updater.app" "$SPARKLE"; do
+  for LIB in "$APP_BUNDLE"/Contents/Frameworks/*.dylib "$APP_BUNDLE/Contents/Helpers/ChannelsHelper" "$SPARKLE/Versions/B/Autoupdate" "$SPARKLE/Versions/B/Updater.app" "$SPARKLE"; do
     codesign --force --timestamp --options runtime --sign "$SIGN_IDENTITY" "$LIB"
   done
   codesign --force --timestamp --options runtime --sign "$SIGN_IDENTITY" "$APP_BUNDLE"
