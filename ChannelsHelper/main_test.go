@@ -1,13 +1,17 @@
 package main
 
 import (
+	"encoding/binary"
 	"crypto/x509"
 	"encoding/pem"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ltaoo/echo/cert"
 
@@ -91,5 +95,47 @@ func TestOnlyKnownRequestsAreServed(t *testing.T) {
 	}
 	if script := do("GET", "/proxy.pac", own, nil).Body.String(); !strings.Contains(script, `"PROXY 127.0.0.1:5; PROXY 127.0.0.1:7890"`) {
 		t.Error(script)
+	}
+}
+
+// WeChat's cached page makes the library report what it did. The app must still read the port first.
+func TestReadyLineComesAlone(t *testing.T) {
+	if dir := os.Getenv("HELPER_TEST_DIR"); dir != "" {
+		if err := serve(dir, "", "DIRECT", false); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
+	home, dir := t.TempDir(), t.TempDir()
+	if err := ensureCertificate(dir); err != nil {
+		t.Fatal(err)
+	}
+	cache := filepath.Join(home, "Library/Containers/com.tencent.xinWeChat/Data/Documents/app_data/radium/web/profiles/web1/Cache/Cache_Data")
+	if err := os.MkdirAll(cache, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	key := "1/0/https://res.wx.qq.com/t/wx_fed/cdn_libs/res/libpag/4.0.5/libpag.min.js"
+	entry := binary.LittleEndian.AppendUint64(nil, 0xfcfb6d1ba7725c30)
+	for _, n := range []uint32{5, uint32(len(key)), 0, 0} {
+		entry = binary.LittleEndian.AppendUint32(entry, n)
+	}
+	if err := os.WriteFile(filepath.Join(cache, "0123456789abcdef_0"), append(entry, key...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	command := exec.Command(os.Args[0], "-test.run=^TestReadyLineComesAlone$")
+	command.Env = append(os.Environ(), "HELPER_TEST_DIR="+dir, "HOME="+home, "CHANNELS_HELPER_TOKEN=0123456789abcdef")
+	input, _ := command.StdinPipe()
+	output, _ := command.StdoutPipe()
+	if err := command.Start(); err != nil {
+		t.Fatal(err)
+	}
+	stop := time.AfterFunc(20*time.Second, func() { _ = command.Process.Kill() })
+	defer stop.Stop()
+	first := make([]byte, 4096)
+	n, _ := output.Read(first)
+	_ = input.Close()
+	_ = command.Wait()
+	if line := string(first[:n]); !strings.HasPrefix(line, `{"port":`) || strings.Count(line, "\n") != 1 {
+		t.Fatalf("%q", line)
 	}
 }

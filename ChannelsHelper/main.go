@@ -23,6 +23,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/ltaoo/echo"
@@ -135,10 +136,9 @@ func serve(dir, upstream, otherwise string, keepCache bool) error {
 	if err != nil {
 		return err
 	}
-	// The libraries print to standard output, which here carries only the ready line.
-	out := os.Stdout
-	if null, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0); err == nil {
-		os.Stdout = null
+	out, err := claimOutput()
+	if err != nil {
+		return err
 	}
 	echo.SetLogEnabled(false)
 	proxy, err := echo.NewEchoWithOptions(cert, key, &echo.Options{InterceptOnlyMatched: true, UpstreamProxy: upstream})
@@ -174,6 +174,25 @@ func serve(dir, upstream, otherwise string, keepCache bool) error {
 	fmt.Fprintf(out, "{\"port\":%d}\n", listener.Addr().(*net.TCPAddr).Port)
 	server := &http.Server{Handler: handler(proxy, client, address, token, otherwise), ReadHeaderTimeout: 20 * time.Second}
 	return server.Serve(listener)
+}
+
+// claimOutput keeps standard output for the ready line alone. Some libraries hold on to the original
+// output from the moment they are loaded, so the descriptor itself is redirected, not just os.Stdout.
+func claimOutput() (*os.File, error) {
+	kept, err := syscall.Dup(1)
+	if err != nil {
+		return nil, err
+	}
+	syscall.CloseOnExec(kept)
+	null, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer null.Close()
+	if err := syscall.Dup2(int(null.Fd()), 1); err != nil {
+		return nil, err
+	}
+	return os.NewFile(uintptr(kept), "ready"), nil
 }
 
 // WeChat keeps the page script it loaded without us. The library moves that cache entry to a backup

@@ -33,6 +33,7 @@ final class ChannelsConnection {
     @ObservationIgnored private var process: Process?
     /// Closing it, also by crashing, ends the helper.
     @ObservationIgnored private var lifeline: Pipe?
+    @ObservationIgnored private var closedWeChat = false
     @ObservationIgnored private var task: Task<Void, Never>?
     private static let restoreKey = "channelsProxyToRestore"
     private static let wechatID = "com.tencent.xinWeChat"
@@ -58,6 +59,7 @@ final class ChannelsConnection {
                 done()
             } catch {
                 tearDown()
+                reopenWeChat()
                 phase = error is CancellationError ? .off : .failed(step, error.localizedDescription)
             }
         }
@@ -125,6 +127,14 @@ final class ChannelsConnection {
         try await Task.detached { try SystemProxy().apply(saved) }.value
         try Task.checkCancellation()
         _ = try await NSWorkspace.shared.openApplication(at: wechat, configuration: NSWorkspace.OpenConfiguration())
+        closedWeChat = false
+    }
+
+    /// Someone whose connection failed should not be left without WeChat.
+    private func reopenWeChat() {
+        guard closedWeChat, let wechat = NSWorkspace.shared.urlForApplication(withBundleIdentifier: Self.wechatID) else { return }
+        closedWeChat = false
+        NSWorkspace.shared.openApplication(at: wechat, configuration: NSWorkspace.OpenConfiguration())
     }
 
     private func waitForPage() async throws {
@@ -154,6 +164,7 @@ final class ChannelsConnection {
             }.value
         }
         guard await running() else { return }
+        closedWeChat = true
         NSRunningApplication.runningApplications(withBundleIdentifier: Self.wechatID).forEach { $0.terminate() }
         var left = 40
         while left > 0, await running() {
@@ -171,13 +182,36 @@ final class ChannelsConnection {
         process.environment = ["HOME": NSHomeDirectory(), "PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "CHANNELS_HELPER_TOKEN": token]
         process.standardInput = input
         process.standardOutput = output
-        process.standardError = FileHandle.nullDevice
-        do { try process.run() } catch { throw ChatVideoError.setupFailed("视频号助手没能启动") }
+        let problems = Pipe()
+        process.standardError = problems
+        do { try process.run() } catch {
+            throw ChatVideoError.setupFailed("系统没有允许视频号助手运行（\(error.localizedDescription)）。公司电脑可能限制了程序运行")
+        }
         (self.process, lifeline) = (process, input)
-        let reader = output.fileHandleForReading
+        let reader = output.fileHandleForReading, errors = problems.fileHandleForReading
         // Ends as well when the helper exits.
-        let line = await Task.detached { reader.availableData }.value
-        guard let port = ((try? JSONSerialization.jsonObject(with: line)) as? [String: Any])?["port"] as? Int else { throw ChatVideoError.setupFailed("视频号助手没能启动") }
+        let text = await Task.detached { () -> String in
+            var text = ""
+            while !text.contains("\n") {
+                let part = reader.availableData
+                if part.isEmpty { break }
+                text += String(decoding: part, as: UTF8.self)
+            }
+            return text
+        }.value
+        guard let port = ((try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any])?["port"] as? Int else {
+            process.terminate()
+            let (reason, killed) = await Task.detached { () -> (String, Bool) in
+                let reason = String(decoding: errors.readDataToEndOfFile(), as: UTF8.self)
+                process.waitUntilExit()
+                return (reason, process.terminationReason == .uncaughtSignal && process.terminationStatus == SIGKILL)
+            }.value
+            if killed { throw ChatVideoError.setupFailed("视频号助手刚启动就被系统或安全软件结束了。公司电脑可能限制了程序运行") }
+            let detail = (reason + text).trimmingCharacters(in: .whitespacesAndNewlines).prefix(200)
+            throw ChatVideoError.setupFailed("视频号助手启动出错\(detail.isEmpty ? "" : "：\(detail)")")
+        }
+        // Nothing is read from it later, and a full pipe must not stall the helper.
+        errors.readabilityHandler = { if $0.availableData.isEmpty { $0.readabilityHandler = nil } }
         helper = ChannelsHelper(port: port, token: token)
         return port
     }

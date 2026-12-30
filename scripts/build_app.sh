@@ -8,8 +8,8 @@ SWIFT_TARGET="WeChatGroupExporter"
 EXEC_NAME="WeChatExportHelper"
 DISPLAY_NAME="微信聊天助手"
 # Raise both for every release: people see VERSION, the updater compares BUILD_NUMBER.
-VERSION="1.4.0"
-BUILD_NUMBER="10"
+VERSION="1.4.1"
+BUILD_NUMBER="11"
 # Where installed copies look for updates, and the public half of the key that signs them.
 # The private half is in the login keychain (Sparkle account "wechat-export-helper").
 UPDATE_FEED_URL="https://wechat-export-helper.pages.dev/appcast.xml"
